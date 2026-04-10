@@ -1,0 +1,1736 @@
+You are Claude Opus acting as one member of a 6-agent technical audit team reviewing a local DJ tooling stack.
+
+Instructions:
+- Produce a very technical audit in Markdown.
+- Focus on logical errors, race conditions, architecture problems, bad assumptions, edge cases, and things that could go wrong but are still in scope.
+- Cite exact file paths and function names from the provided excerpts.
+- Explain why each issue matters and how it could fail in practice.
+- Prefer findings over compliments.
+- Do not suggest unrelated product ideas.
+- Do not write code patches; write an audit report.
+- Start with a section called Findings.
+- For each finding, include Severity, Evidence, Why it fails, and Recommended fix direction.
+- End with Residual Risks.
+
+Lens:
+Audit BPM analysis, structure detection, bass/kick alignment, loudness telemetry, reward/scoring logic, and DSP/statistical mistakes in transition quality estimation.
+
+Code context:
+## scripts/dj_tools.py:519-553 :: recommended_entry_seconds
+```python
+def recommended_entry_seconds(record: dict[str, object]) -> float:
+    stem_meta = stem_metadata_for_record(record)
+    if isinstance(stem_meta, dict):
+        analysis = stem_meta.get("analysis")
+        if isinstance(analysis, dict):
+            value = analysis.get("instrumental_entry_seconds")
+            if isinstance(value, (int, float)):
+                return float(value)
+    structure_meta = structure_metadata_for_record(record)
+    if isinstance(structure_meta, dict):
+        analysis = structure_meta.get("analysis")
+        if isinstance(analysis, dict):
+            value = analysis.get("recommended_entry_seconds")
+            if isinstance(value, (int, float)):
+                return float(value)
+    bpm = metric_bpm(record)
+    if bpm is None or bpm <= 0:
+        return 12.0
+
+    online = record.get("online")
+    metrics = online.get("metrics") if isinstance(online, dict) else None
+    duration_text = metrics.get("duration") if isinstance(metrics, dict) else None
+    total_seconds = None
+    if isinstance(duration_text, str) and ":" in duration_text:
+        try:
+            mins, secs = duration_text.split(":", 1)
+            total_seconds = int(mins) * 60 + int(secs)
+        except ValueError:
+            total_seconds = None
+
+    title = normalize_title(str(record.get("title") or ""))
+    has_long_intro = any(token in title for token in ("remix", "mix", "edit", "extended"))
+    bars = 16 if has_long_intro or (total_seconds is not None and total_seconds >= 240) else 8
+    seconds = (60.0 / bpm) * 4 * bars
+    return max(8.0, min(32.0, round(seconds, 2)))
+```
+
+## scripts/dj_tools.py:556-578 :: extract_songbpm_metrics
+```python
+def extract_songbpm_metrics(html_text: str) -> dict[str, object] | None:
+    title_match = re.search(r"<h1[^>]*>\s*(.*?)\s*</h1>", html_text, re.S)
+    artist_match = re.search(r"\|\s*Tempo for .*? by (.*?) \| SongBPM", html_text, re.S)
+    metrics_match = re.search(
+        r"Song Metrics.*?Key\s*</dt>\s*<dd[^>]*>\s*(.*?)\s*</dd>.*?Duration\s*</dt>\s*<dd[^>]*>\s*(.*?)\s*</dd>.*?Tempo \(BPM\)\s*</dt>\s*<dd[^>]*>\s*(\d{2,3})\s*</dd>",
+        html_text,
+        re.S,
+    )
+    if not title_match or not metrics_match:
+        return None
+    energy_match = re.search(r"has\s*<span[^>]*>\s*([^<]+?)\s*</span>\s*energy", html_text, re.S)
+    dance_match = re.search(r"and is\s*<span[^>]*>\s*([^<]+?)\s*</span>\s*with a time signature", html_text, re.S)
+    time_signature_match = re.search(r"time signature of\s*<span[^>]*>\s*(\d+)\s*beats per bar", html_text, re.S)
+    return {
+        "title": html.unescape(title_match.group(1).strip()),
+        "artist": html.unescape(artist_match.group(1).strip()) if artist_match else None,
+        "key": html.unescape(metrics_match.group(1).strip()),
+        "duration": html.unescape(metrics_match.group(2).strip()),
+        "bpm": int(metrics_match.group(3)),
+        "energy_text": html.unescape(energy_match.group(1).strip()) if energy_match else None,
+        "danceability_text": html.unescape(dance_match.group(1).strip()) if dance_match else None,
+        "time_signature_beats": int(time_signature_match.group(1)) if time_signature_match else None,
+    }
+```
+
+## scripts/dj_tools.py:633-674 :: best_songbpm_match
+```python
+def best_songbpm_match(track: dict[str, object]) -> dict[str, object] | None:
+    title = str(track.get("title") or "").strip()
+    artist = primary_artist(track)
+    query = title + (f" {artist}" if artist else "")
+    search_page_url = songbpm_search_page(query)
+    search_html = http_get_text(search_page_url)
+    seen: set[str] = set()
+    candidate_urls: list[str] = []
+    for candidate in re.findall(r'href="(/@[^"#]+)"', search_html):
+        if candidate.endswith("/apple-music"):
+            continue
+        if candidate.count("/") < 2:
+            continue
+        full_url = "https://songbpm.com" + candidate
+        if full_url in seen:
+            continue
+        seen.add(full_url)
+        candidate_urls.append(full_url)
+
+    best: dict[str, object] | None = None
+    for candidate_url in candidate_urls[:5]:
+        try:
+            candidate_html = http_get_text(candidate_url)
+            metrics = extract_songbpm_metrics(candidate_html)
+        except Exception:
+            continue
+        if metrics is None:
+            continue
+        title_score = title_match_score(title, str(metrics.get("title") or ""))
+        artist_score = artist_match_score(artist, metrics.get("artist"))
+        total = 0.8 * title_score + 0.2 * artist_score
+        entry = {
+            "url": candidate_url,
+            "metrics": metrics,
+            "title_score": title_score,
+            "artist_score": artist_score,
+            "match_score": total,
+        }
+        if best is None or float(entry["match_score"]) > float(best["match_score"]):
+            best = entry
+
+    return best
+```
+
+## scripts/dj_tools.py:677-705 :: resolve_online_track_metadata
+```python
+def resolve_online_track_metadata(track: dict[str, object]) -> dict[str, object]:
+    title = str(track.get("title") or "").strip()
+    artist = primary_artist(track)
+    query = title
+    if artist:
+        query += f" {artist}"
+
+    result: dict[str, object] = {
+        "query": query,
+        "source": None,
+        "url": None,
+        "metrics": None,
+        "status": "not-found",
+    }
+    best_match = best_songbpm_match(track)
+    if not best_match:
+        return result
+
+    result["source"] = "SongBPM"
+    result["url"] = best_match["url"]
+    result["metrics"] = best_match["metrics"]
+    result["match_score"] = round(float(best_match["match_score"]), 4)
+    result["title_score"] = round(float(best_match["title_score"]), 4)
+    result["artist_score"] = round(float(best_match["artist_score"]), 4)
+    if float(best_match["match_score"]) < 0.72:
+        result["status"] = "low-confidence"
+        return result
+    result["status"] = "ok"
+    return result
+```
+
+## scripts/dj_tools.py:769-790 :: metric_bpm
+```python
+def metric_bpm(record: dict[str, object]) -> float | None:
+    online = record.get("online")
+    if isinstance(online, dict) and online.get("status") == "ok":
+        metrics = online.get("metrics")
+        if isinstance(metrics, dict):
+            value = metrics.get("bpm")
+            if isinstance(value, (int, float)):
+                return float(value)
+    local_scan = record.get("local_scan")
+    if isinstance(local_scan, dict):
+        bpm_payload = local_scan.get("bpm")
+        if isinstance(bpm_payload, dict):
+            value = bpm_payload.get("bpm")
+            if isinstance(value, (int, float)):
+                return float(value)
+    structure = structure_metadata_for_record(record)
+    analysis = structure.get("analysis") if isinstance(structure, dict) else None
+    if isinstance(analysis, dict):
+        value = analysis.get("tempo_bpm")
+        if isinstance(value, (int, float)):
+            return float(value)
+    return None
+```
+
+## scripts/dj_tools.py:793-801 :: metric_key
+```python
+def metric_key(record: dict[str, object]) -> str | None:
+    online = record.get("online")
+    if isinstance(online, dict) and online.get("status") == "ok":
+        metrics = online.get("metrics")
+        if isinstance(metrics, dict):
+            value = metrics.get("key")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+```
+
+## scripts/dj_tools.py:804-812 :: metric_danceability
+```python
+def metric_danceability(record: dict[str, object]) -> str | None:
+    online = record.get("online")
+    if isinstance(online, dict) and online.get("status") == "ok":
+        metrics = online.get("metrics")
+        if isinstance(metrics, dict):
+            value = metrics.get("danceability_text")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+```
+
+## scripts/dj_tools.py:815-825 :: stem_metadata_for_record
+```python
+def stem_metadata_for_record(record: dict[str, object]) -> dict[str, object] | None:
+    path = stem_metadata_path(record)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text())
+    except Exception:
+        return None
+    if isinstance(payload, dict):
+        return payload
+    return None
+```
+
+## scripts/dj_tools.py:832-842 :: structure_metadata_for_record
+```python
+def structure_metadata_for_record(record: dict[str, object]) -> dict[str, object] | None:
+    path = structure_metadata_path(record)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text())
+    except Exception:
+        return None
+    if isinstance(payload, dict):
+        return payload
+    return None
+```
+
+## scripts/dj_tools.py:845-871 :: ensure_track_audio
+```python
+def ensure_track_audio(record: dict[str, object]) -> Path:
+    source = stem_source_path(record)
+    if source.exists() and source.stat().st_size > 0:
+        return source
+    url = str(record.get("url") or "")
+    if not url:
+        raise SystemExit("Track URL is missing; cannot download source audio")
+    source.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        YT_DLP_BIN,
+        "--no-playlist",
+        "-x",
+        "--audio-format",
+        "wav",
+        "-o",
+        str(source),
+        url,
+    ]
+    try:
+        subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except subprocess.CalledProcessError as exc:
+        if not (source.exists() and source.stat().st_size > 0):
+            stderr = exc.stderr.strip() if isinstance(exc.stderr, str) else str(exc)
+            raise SystemExit(f"yt-dlp failed for {url}: {stderr}") from exc
+    if not source.exists():
+        raise SystemExit(f"yt-dlp completed but source file was not created: {source}")
+    return source
+```
+
+## scripts/dj_tools.py:874-916 :: ensure_preview_audio
+```python
+def ensure_preview_audio(record: dict[str, object], *, preview_seconds: float = STEM_PREVIEW_SECONDS) -> Path:
+    preview = stem_preview_path(record)
+    if preview.exists() and preview.stat().st_size > 0:
+        try:
+            probe = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(preview),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            duration = float((probe.stdout or "0").strip() or 0.0)
+        except Exception:
+            duration = 0.0
+        if 0.0 < duration <= preview_seconds + 0.75:
+            return preview
+    preview.parent.mkdir(parents=True, exist_ok=True)
+    source = ensure_track_audio(record)
+    command = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(source),
+        "-t",
+        f"{float(preview_seconds):.3f}",
+        str(preview),
+    ]
+    subprocess.run(command, check=True)
+    if not preview.exists():
+        raise SystemExit(f"ffmpeg completed but preview audio was not created: {preview}")
+    return preview
+```
+
+## scripts/dj_tools.py:919-942 :: ensure_track_stems
+```python
+def ensure_track_stems(record: dict[str, object], *, model: str = "htdemucs") -> dict[str, Path]:
+    source = ensure_preview_audio(record)
+    stems = stem_paths(record)
+    if all(path.exists() and path.stat().st_size > 0 for path in stems.values()):
+        return stems
+    out_dir = stem_track_dir(record) / "preview_demucs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    command = [
+        sys.executable,
+        "-m",
+        "demucs.separate",
+        "-n",
+        model,
+        "-d",
+        "cpu",
+        "-o",
+        str(out_dir),
+        str(source),
+    ]
+    subprocess.run(command, check=True)
+    missing = [name for name, path in stems.items() if not path.exists()]
+    if missing:
+        raise SystemExit(f"Demucs finished but stems are missing: {', '.join(missing)}")
+    return stems
+```
+
+## scripts/dj_tools.py:991-1015 :: bass_pattern_alignment
+```python
+def bass_pattern_alignment(source_pattern: list[float], target_pattern: list[float], *, max_shift: int = 2) -> dict[str, float]:
+    if not source_pattern or not target_pattern:
+        return {"score": 0.0, "shift": 0.0}
+    length = min(len(source_pattern), len(target_pattern))
+    if length <= 1:
+        return {"score": 0.0, "shift": 0.0}
+    source = _normalize_pattern(source_pattern[:length])
+    target = _normalize_pattern(target_pattern[:length])
+    best_score = -1.0
+    best_shift = 0
+    for shift in range(-max_shift, max_shift + 1):
+        aligned_source: list[float] = []
+        aligned_target: list[float] = []
+        for index in range(length):
+            j = index + shift
+            if 0 <= j < length:
+                aligned_source.append(source[index])
+                aligned_target.append(target[j])
+        if len(aligned_source) < 2:
+            continue
+        score = sum(a * b for a, b in zip(aligned_source, aligned_target)) / len(aligned_source)
+        if score > best_score:
+            best_score = score
+            best_shift = shift
+    return {"score": max(0.0, round(best_score, 4)), "shift": float(best_shift)}
+```
+
+## scripts/dj_tools.py:1018-1199 :: analyze_track_structure
+```python
+def analyze_track_structure(record: dict[str, object], *, force: bool = False) -> dict[str, object]:
+    import librosa
+    import numpy as np
+    from scipy import signal as scipy_signal
+
+    cached = structure_metadata_for_record(record)
+    if (
+        not force
+        and isinstance(cached, dict)
+        and int(cached.get("version", 0)) == STRUCTURE_ANALYSIS_VERSION
+    ):
+        return cached
+
+    source = ensure_track_audio(record)
+    audio, sample_rate = librosa.load(str(source), sr=22050, mono=True)
+    if audio.size == 0:
+        raise SystemExit(f"Unable to analyze empty audio file: {source}")
+
+    hop_length = 512
+    frame_length = 2048
+    duration_seconds = float(audio.size / sample_rate)
+    rms = librosa.feature.rms(y=audio, frame_length=frame_length, hop_length=hop_length)[0]
+    onset_env = librosa.onset.onset_strength(y=audio, sr=sample_rate, hop_length=hop_length)
+    centroid = librosa.feature.spectral_centroid(y=audio, sr=sample_rate, hop_length=hop_length)[0]
+    band_sos = scipy_signal.butter(4, [35.0, 180.0], btype="bandpass", fs=sample_rate, output="sos")
+    low_band = scipy_signal.sosfiltfilt(band_sos, audio).astype("float32", copy=False)
+    low_rms = librosa.feature.rms(y=low_band, frame_length=frame_length, hop_length=hop_length)[0]
+    low_flux = np.maximum(0.0, np.diff(low_rms, prepend=low_rms[:1]))
+    frame_times = librosa.frames_to_time(np.arange(len(rms)), sr=sample_rate, hop_length=hop_length)
+
+    tempo, beat_frames = librosa.beat.beat_track(
+        onset_envelope=onset_env,
+        sr=sample_rate,
+        hop_length=hop_length,
+    )
+    try:
+        tempo_value = float(tempo)
+    except TypeError:
+        import numpy as np
+
+        tempo_value = float(np.asarray(tempo).reshape(-1)[0])
+    beat_times = librosa.frames_to_time(beat_frames, sr=sample_rate, hop_length=hop_length)
+    metric = metric_bpm(record)
+    if beat_times.size < 24:
+        fallback_bpm = metric or (tempo_value if tempo_value > 0 else 120.0)
+        beat_interval = 60.0 / max(1e-6, fallback_bpm)
+        beat_times = np.arange(0.0, duration_seconds, beat_interval, dtype=np.float32)
+        tempo_value = fallback_bpm
+
+    rms_ref = max(_safe_percentile(rms, 90, 1e-4), 1e-4)
+    onset_ref = max(_safe_percentile(onset_env, 90, 1e-4), 1e-4)
+    centroid_ref = max(_safe_percentile(centroid, 90, 1.0), 1.0)
+    low_rms_ref = max(_safe_percentile(low_rms, 90, 1e-4), 1e-4)
+    low_flux_ref = max(_safe_percentile(low_flux, 90, 1e-4), 1e-4)
+
+    beat_low_levels: list[float] = []
+    beat_kick_levels: list[float] = []
+    for beat_index in range(len(beat_times) - 1):
+        beat_start = float(beat_times[beat_index])
+        beat_end = float(beat_times[beat_index + 1])
+        beat_chunk = _window_slice(low_rms, frame_times, beat_start, beat_end)
+        kick_chunk = _window_slice(low_flux, frame_times, beat_start, beat_end)
+        beat_low_levels.append(float(np.mean(beat_chunk) / low_rms_ref) if beat_chunk.size else 0.0)
+        beat_kick_levels.append(float(np.mean(kick_chunk) / low_flux_ref) if kick_chunk.size else 0.0)
+
+    stem_meta = stem_metadata_for_record(record)
+    stem_candidates = []
+    if isinstance(stem_meta, dict):
+        stem_analysis = stem_meta.get("analysis")
+        if isinstance(stem_analysis, dict):
+            raw_candidates = stem_analysis.get("candidates")
+            if isinstance(raw_candidates, list):
+                stem_candidates = [item for item in raw_candidates if isinstance(item, dict)]
+
+    windows: list[dict[str, float | str]] = []
+    stride = 4
+    beats_per_phrase = 8
+    for index in range(beats_per_phrase, max(beats_per_phrase, len(beat_times) - beats_per_phrase), stride):
+        boundary = float(beat_times[index])
+        prev_start = float(beat_times[index - beats_per_phrase])
+        next_end = float(beat_times[min(index + beats_per_phrase, len(beat_times) - 1)])
+        prev_rms = float(np.mean(_window_slice(rms, frame_times, prev_start, boundary)) / rms_ref)
+        next_rms = float(np.mean(_window_slice(rms, frame_times, boundary, next_end)) / rms_ref)
+        prev_onset = float(np.mean(_window_slice(onset_env, frame_times, prev_start, boundary)) / onset_ref)
+        next_onset = float(np.mean(_window_slice(onset_env, frame_times, boundary, next_end)) / onset_ref)
+        prev_centroid = float(np.mean(_window_slice(centroid, frame_times, prev_start, boundary)) / centroid_ref)
+        next_centroid = float(np.mean(_window_slice(centroid, frame_times, boundary, next_end)) / centroid_ref)
+        prev_low_rms = float(np.mean(_window_slice(low_rms, frame_times, prev_start, boundary)) / low_rms_ref)
+        next_low_rms = float(np.mean(_window_slice(low_rms, frame_times, boundary, next_end)) / low_rms_ref)
+        prev_low_flux = float(np.mean(_window_slice(low_flux, frame_times, prev_start, boundary)) / low_flux_ref)
+        next_low_flux = float(np.mean(_window_slice(low_flux, frame_times, boundary, next_end)) / low_flux_ref)
+        position_ratio = boundary / max(duration_seconds, 1e-6)
+        valley_score = max(0.0, prev_rms - next_rms) + 0.8 * max(0.0, prev_onset - next_onset)
+        drop_score = max(0.0, next_rms - prev_rms) + 0.65 * max(0.0, next_onset - prev_onset)
+        build_score = 0.55 * max(0.0, next_onset - prev_onset) + 0.35 * max(0.0, next_centroid - prev_centroid)
+        entry_sparsity = max(0.0, 1.1 - next_onset) + 0.6 * max(0.0, 1.0 - next_rms)
+        outro_bias = max(0.0, min(1.0, (position_ratio - 0.62) / 0.28))
+        intro_bias = max(0.0, min(1.0, (0.3 - position_ratio) / 0.3))
+        stem_bonus = 0.0
+        vocal_penalty = 0.0
+        stem_vocals = 0.0
+        stem_instrumental_score = 0.0
+        if stem_candidates:
+            nearest = min(stem_candidates, key=lambda item: abs(float(item.get("start_seconds", 0.0)) - boundary))
+            if abs(float(nearest.get("start_seconds", 0.0)) - boundary) <= 6.0:
+                stem_instrumental_score = max(0.0, float(nearest.get("instrumental_score", 0.0)))
+                stem_vocals = max(0.0, float(nearest.get("vocals", 0.0)))
+                stem_bonus = stem_instrumental_score * 0.18
+                vocal_penalty = max(0.0, stem_vocals - 0.55) * 0.45
+        bass_release = max(0.0, prev_low_rms - next_low_rms) + 0.8 * max(0.0, prev_low_flux - next_low_flux)
+        bass_pickup = max(0.0, next_low_rms - prev_low_rms) + 0.8 * max(0.0, next_low_flux - prev_low_flux)
+        outgoing_score = 1.15 * valley_score + 0.95 * bass_release + 0.8 * outro_bias + 0.28 * entry_sparsity - 0.4 * vocal_penalty
+        incoming_score = 0.85 * intro_bias + 0.72 * build_score + 0.62 * entry_sparsity + 0.3 * drop_score + 0.95 * bass_pickup + stem_bonus - 0.25 * vocal_penalty
+        entry_score = incoming_score
+        beat_index = max(0, min(index, len(beat_low_levels)))
+        outgoing_bass_pattern = [round(value, 4) for value in beat_low_levels[max(0, beat_index - beats_per_phrase):beat_index]]
+        incoming_bass_pattern = [round(value, 4) for value in beat_low_levels[beat_index:min(len(beat_low_levels), beat_index + beats_per_phrase)]]
+        outgoing_kick_pattern = [round(value, 4) for value in beat_kick_levels[max(0, beat_index - beats_per_phrase):beat_index]]
+        incoming_kick_pattern = [round(value, 4) for value in beat_kick_levels[beat_index:min(len(beat_kick_levels), beat_index + beats_per_phrase)]]
+        window = {
+            "boundary_seconds": round(boundary, 2),
+            "prev_start_seconds": round(prev_start, 2),
+            "next_end_seconds": round(next_end, 2),
+            "position_ratio": round(position_ratio, 4),
+            "prev_rms": round(prev_rms, 4),
+            "next_rms": round(next_rms, 4),
+            "prev_onset": round(prev_onset, 4),
+            "next_onset": round(next_onset, 4),
+            "prev_centroid": round(prev_centroid, 4),
+            "next_centroid": round(next_centroid, 4),
+            "prev_low_rms": round(prev_low_rms, 4),
+            "next_low_rms": round(next_low_rms, 4),
+            "prev_low_flux": round(prev_low_flux, 4),
+            "next_low_flux": round(next_low_flux, 4),
+            "valley_score": round(valley_score, 4),
+            "drop_score": round(drop_score, 4),
+            "build_score": round(build_score, 4),
+            "bass_release": round(bass_release, 4),
+            "bass_pickup": round(bass_pickup, 4),
+            "entry_sparsity": round(entry_sparsity, 4),
+            "entry_score": round(entry_score, 4),
+            "outgoing_score": round(outgoing_score, 4),
+            "incoming_score": round(incoming_score, 4),
+            "stem_bonus": round(stem_bonus, 4),
+            "vocal_penalty": round(vocal_penalty, 4),
+            "stem_vocals": round(stem_vocals, 4),
+            "stem_instrumental_score": round(stem_instrumental_score, 4),
+            "outgoing_bass_pattern": outgoing_bass_pattern,
+            "incoming_bass_pattern": incoming_bass_pattern,
+            "outgoing_kick_pattern": outgoing_kick_pattern,
+            "incoming_kick_pattern": incoming_kick_pattern,
+        }
+        window["label"] = _classify_window(window)  # type: ignore[index]
+        windows.append(window)
+
+    top_outgoing = sorted(windows, key=lambda item: float(item["outgoing_score"]), reverse=True)[:8]
+    top_incoming = sorted(windows, key=lambda item: float(item["incoming_score"]), reverse=True)[:8]
+    best_entry = top_incoming[0]["boundary_seconds"] if top_incoming else recommended_entry_seconds(record)
+    metadata = {
+        "version": STRUCTURE_ANALYSIS_VERSION,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "track": {
+            "title": record.get("title"),
+            "primary_artist": record.get("primary_artist") or primary_artist(record),
+            "url": record.get("url"),
+            "key": stem_track_key(record),
+        },
+        "source_audio": str(source),
+        "analysis": {
+            "sample_rate": sample_rate,
+            "duration_seconds": round(duration_seconds, 3),
+            "tempo_bpm": round(float(tempo_value), 3),
+            "beat_count": int(beat_times.size),
+            "recommended_entry_seconds": best_entry,
+            "top_outgoing_windows": top_outgoing,
+            "top_incoming_windows": top_incoming,
+        },
+    }
+    path = structure_metadata_path(record)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(metadata, indent=2) + "\n")
+    return metadata
+```
+
+## scripts/dj_tools.py:1202-1323 :: detect_transition_windows_between
+```python
+def detect_transition_windows_between(
+    source_record: dict[str, object],
+    target_record: dict[str, object],
+    *,
+    force: bool = False,
+) -> dict[str, object]:
+    source_structure = analyze_track_structure(source_record, force=force)
+    target_structure = analyze_track_structure(target_record, force=force)
+    source_analysis = source_structure.get("analysis") if isinstance(source_structure.get("analysis"), dict) else {}
+    target_analysis = target_structure.get("analysis") if isinstance(target_structure.get("analysis"), dict) else {}
+    source_windows = source_analysis.get("top_outgoing_windows") if isinstance(source_analysis, dict) else []
+    target_windows = target_analysis.get("top_incoming_windows") if isinstance(target_analysis, dict) else []
+    if not isinstance(source_windows, list) or not isinstance(target_windows, list):
+        raise SystemExit("Missing structure windows for pair detection")
+
+    normalized = normalize_bpm_pair(metric_bpm(source_record), metric_bpm(target_record))
+    bpm_delta = normalized.get("delta")
+    if bpm_delta is None:
+        bpm_score = 0.0
+    else:
+        bpm_score = max(0.0, 1.0 - min(float(bpm_delta), 12.0) / 12.0)
+    key_score, key_reason = key_compatibility_score(metric_key(source_record), metric_key(target_record))
+
+    pairings: list[dict[str, object]] = []
+    for source_window in source_windows[:6]:
+        for target_window in target_windows[:6]:
+            bass_alignment = bass_pattern_alignment(
+                [float(value) for value in source_window.get("outgoing_bass_pattern", [])],
+                [float(value) for value in target_window.get("incoming_bass_pattern", [])],
+            )
+            kick_alignment = bass_pattern_alignment(
+                [float(value) for value in source_window.get("outgoing_kick_pattern", [])],
+                [float(value) for value in target_window.get("incoming_kick_pattern", [])],
+                max_shift=1,
+            )
+            bass_swap_shape = (
+                0.7 * max(0.0, float(source_window.get("bass_release", 0.0)))
+                + 0.7 * max(0.0, float(target_window.get("bass_pickup", 0.0)))
+                + 0.35 * max(0.0, float(source_window.get("prev_low_rms", 0.0)) - float(target_window.get("prev_low_rms", 0.0)))
+            )
+            vocal_clash = max(
+                0.0,
+                float(source_window.get("stem_vocals", 0.0)) + float(target_window.get("stem_vocals", 0.0)) - 0.78,
+            )
+            overlap_risk = (
+                0.55 * max(0.0, float(source_window.get("next_rms", 0.0)) - 0.85)
+                + 0.45 * max(0.0, float(target_window.get("next_rms", 0.0)) - 0.95)
+                + 0.35 * max(0.0, float(source_window.get("next_onset", 0.0)) + float(target_window.get("next_onset", 0.0)) - 1.75)
+                + 0.25 * max(0.0, float(source_window.get("next_low_rms", 0.0)) + float(target_window.get("next_low_rms", 0.0)) - 1.55)
+                + 0.45 * vocal_clash
+            )
+            handoff_bonus = 0.0
+            source_label = str(source_window.get("label") or "")
+            target_label = str(target_window.get("label") or "")
+            if source_label in {"outro", "breakdown", "release"}:
+                handoff_bonus += 0.35
+            if target_label in {"intro", "instrumental-entry", "build-drop"}:
+                handoff_bonus += 0.35
+            score = (
+                0.42 * float(source_window.get("outgoing_score", 0.0))
+                + 0.48 * float(target_window.get("incoming_score", 0.0))
+                + 0.3 * float(bass_alignment.get("score", 0.0))
+                + 0.26 * float(kick_alignment.get("score", 0.0))
+                + 0.24 * bass_swap_shape
+                + 0.35 * bpm_score
+                + 0.15 * key_score
+                + handoff_bonus
+                - 0.55 * overlap_risk
+                - 0.4 * vocal_clash
+            )
+            if (
+                bpm_delta is not None
+                and bpm_delta <= 3
+                and overlap_risk <= 0.42
+                and float(bass_alignment.get("score", 0.0)) >= 0.18
+                and float(kick_alignment.get("score", 0.0)) >= 0.22
+                and vocal_clash <= 0.08
+            ):
+                transition = "bass-swap"
+            elif overlap_risk <= 0.58 and vocal_clash <= 0.18:
+                transition = "loop-roll-swap"
+            else:
+                transition = "transform-swap"
+            pairings.append(
+                {
+                    "score": round(score, 4),
+                    "recommended_transition": transition,
+                    "source_boundary_seconds": source_window.get("boundary_seconds"),
+                    "target_entry_seconds": target_window.get("boundary_seconds"),
+                    "source_label": source_label,
+                    "target_label": target_label,
+                    "overlap_risk": round(overlap_risk, 4),
+                    "bass_alignment_score": round(float(bass_alignment.get("score", 0.0)), 4),
+                    "bass_alignment_shift_beats": round(float(bass_alignment.get("shift", 0.0)), 4),
+                    "kick_alignment_score": round(float(kick_alignment.get("score", 0.0)), 4),
+                    "kick_alignment_shift_beats": round(float(kick_alignment.get("shift", 0.0)), 4),
+                    "bass_swap_shape": round(bass_swap_shape, 4),
+                    "vocal_clash_score": round(vocal_clash, 4),
+                    "bpm_delta": bpm_delta,
+                    "key_reason": key_reason,
+                    "source_window": source_window,
+                    "target_window": target_window,
+                }
+            )
+    pairings.sort(key=lambda item: float(item["score"]), reverse=True)
+    return {
+        "source_track": {
+            "title": source_record.get("title"),
+            "bpm": metric_bpm(source_record),
+            "key": metric_key(source_record),
+        },
+        "target_track": {
+            "title": target_record.get("title"),
+            "bpm": metric_bpm(target_record),
+            "key": metric_key(target_record),
+        },
+        "normalized_bpm": normalized,
+        "key_reason": key_reason,
+        "pairings": pairings[:8],
+        "source_structure": source_structure,
+        "target_structure": target_structure,
+    }
+```
+
+## scripts/dj_tools.py:1326-1410 :: analyze_prepared_stems
+```python
+def analyze_prepared_stems(record: dict[str, object]) -> dict[str, object]:
+    import numpy as np
+    import soundfile as sf
+
+    stems = ensure_track_stems(record)
+    buffers: dict[str, np.ndarray] = {}
+    sample_rate = None
+    for name, path in stems.items():
+        audio, sr = sf.read(path, always_2d=True)
+        if sample_rate is None:
+            sample_rate = int(sr)
+        elif int(sr) != sample_rate:
+            raise SystemExit(f"Stem sample-rate mismatch in {path}")
+        buffers[name] = audio.mean(axis=1).astype("float32", copy=False)
+
+    if sample_rate is None:
+        raise SystemExit("Could not read prepared stems")
+    duration = min(len(buffer) for buffer in buffers.values()) / sample_rate
+    bpm = metric_bpm(record)
+    bar_seconds = (60.0 / bpm) * 4 if bpm and bpm > 0 else 2.0
+    window_seconds = min(max(bar_seconds * 4, 6.0), 16.0)
+    hop_seconds = min(max(bar_seconds, 1.0), 4.0)
+    search_start = 8.0
+    search_end = min(max(duration * 0.55, 40.0), max(search_start + window_seconds, duration - window_seconds))
+
+    refs: dict[str, float] = {}
+    for name, buffer in buffers.items():
+        rms = np.sqrt(np.maximum(1e-12, np.convolve(buffer * buffer, np.ones(2048) / 2048, mode="valid")))
+        refs[name] = float(np.percentile(rms, 85)) if rms.size else 1e-4
+        refs[name] = max(refs[name], 1e-4)
+
+    candidates: list[dict[str, float]] = []
+    position = search_start
+    while position + window_seconds <= search_end + 1e-6:
+        start = int(position * sample_rate)
+        stop = int((position + window_seconds) * sample_rate)
+        features: dict[str, float] = {}
+        for name, buffer in buffers.items():
+            chunk = buffer[start:stop]
+            rms = float(np.sqrt(np.mean(np.square(chunk)))) if chunk.size else 0.0
+            features[name] = rms / refs[name]
+        rhythm = 1.25 * features["drums"] + 0.85 * features["bass"] + 0.7 * features["other"]
+        vocal_penalty = 2.3 * features["vocals"]
+        quiet_penalty = max(0.0, 0.8 - (features["drums"] + features["other"])) * 1.8
+        instrumental_score = rhythm - vocal_penalty - quiet_penalty
+        candidates.append(
+            {
+                "start_seconds": round(position, 2),
+                "end_seconds": round(position + window_seconds, 2),
+                "instrumental_score": round(instrumental_score, 4),
+                "vocals": round(features["vocals"], 4),
+                "drums": round(features["drums"], 4),
+                "bass": round(features["bass"], 4),
+                "other": round(features["other"], 4),
+            }
+        )
+        position += hop_seconds
+
+    ranked = sorted(candidates, key=lambda item: item["instrumental_score"], reverse=True)
+    best = ranked[0] if ranked else {"start_seconds": 12.0}
+    metadata = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "track": {
+            "title": record.get("title"),
+            "primary_artist": record.get("primary_artist") or primary_artist(record),
+            "url": record.get("url"),
+            "key": stem_track_key(record),
+        },
+        "source_audio": str(stem_source_path(record)),
+        "preview_audio": str(stem_preview_path(record)),
+        "stems": {name: str(path) for name, path in stems.items()},
+        "analysis": {
+            "sample_rate": sample_rate,
+            "duration_seconds": round(duration, 3),
+            "preview_seconds": STEM_PREVIEW_SECONDS,
+            "window_seconds": round(window_seconds, 3),
+            "hop_seconds": round(hop_seconds, 3),
+            "instrumental_entry_seconds": best["start_seconds"],
+            "candidates": ranked[:8],
+        },
+    }
+    metadata_path = stem_metadata_path(record)
+    metadata_path.parent.mkdir(parents=True, exist_ok=True)
+    metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
+    return metadata
+```
+
+## scripts/dj_tools.py:1447-1452 :: key_to_pitch_class
+```python
+def key_to_pitch_class(key: str | None) -> int | None:
+    if not key:
+        return None
+    token = key.split("/", 1)[0].strip()
+    token = token.replace("♯", "#").replace("♭", "b").upper()
+    return SEMITONES.get(token)
+```
+
+## scripts/dj_tools.py:1455-1467 :: key_compatibility_score
+```python
+def key_compatibility_score(a: str | None, b: str | None) -> tuple[float, str]:
+    a_pc = key_to_pitch_class(a)
+    b_pc = key_to_pitch_class(b)
+    if a_pc is None or b_pc is None:
+        return 0.0, "missing key"
+    delta = min((a_pc - b_pc) % 12, (b_pc - a_pc) % 12)
+    if delta == 0:
+        return 1.0, "same key"
+    if delta in (5, 7):
+        return 0.7, "compatible fifth/fourth"
+    if delta in (1, 2):
+        return 0.35, "nearby key"
+    return 0.0, "distant key"
+```
+
+## scripts/dj_tools.py:1470-1476 :: title_similarity_bonus
+```python
+def title_similarity_bonus(source_title: str, candidate_title: str) -> float:
+    source_tokens = {token for token in re.findall(r"[a-z0-9]+", normalize_title(source_title)) if len(token) > 2}
+    candidate_tokens = {token for token in re.findall(r"[a-z0-9]+", normalize_title(candidate_title)) if len(token) > 2}
+    if not source_tokens or not candidate_tokens:
+        return 0.0
+    overlap = len(source_tokens & candidate_tokens)
+    return min(0.1, overlap * 0.03)
+```
+
+## scripts/dj_tools.py:1479-1486 :: danceability_score
+```python
+def danceability_score(source: str | None, candidate: str | None) -> float:
+    if not source or not candidate:
+        return 0.0
+    if source == candidate:
+        return 0.1
+    if "very danceable" in (source, candidate) and "somewhat danceable" in (source, candidate):
+        return 0.05
+    return 0.0
+```
+
+## scripts/dj_tools.py:1500-1534 :: score_candidate
+```python
+def score_candidate(source: dict[str, object], candidate: dict[str, object]) -> dict[str, object]:
+    source_bpm = metric_bpm(source)
+    candidate_bpm = metric_bpm(candidate)
+    normalized = normalize_bpm_pair(source_bpm, candidate_bpm)
+    bpm_delta = normalized.get("delta")
+    if bpm_delta is None:
+        bpm_score = 0.0
+        bpm_reason = "missing bpm"
+    elif bpm_delta <= 1:
+        bpm_score = 1.0
+        bpm_reason = f"tight bpm ({bpm_delta:.1f})"
+    elif bpm_delta <= 3:
+        bpm_score = 0.82
+        bpm_reason = f"close bpm ({bpm_delta:.1f})"
+    elif bpm_delta <= 6:
+        bpm_score = 0.56
+        bpm_reason = f"workable bpm ({bpm_delta:.1f})"
+    elif bpm_delta <= 10:
+        bpm_score = 0.26
+        bpm_reason = f"wide bpm ({bpm_delta:.1f})"
+    else:
+        bpm_score = 0.0
+        bpm_reason = f"bad bpm ({bpm_delta:.1f})"
+
+    key_score, key_reason = key_compatibility_score(metric_key(source), metric_key(candidate))
+    dance_score = danceability_score(metric_danceability(source), metric_danceability(candidate))
+    title_bonus = title_similarity_bonus(str(source.get("title") or ""), str(candidate.get("title") or ""))
+    remix_bonus = 0.05 if ("remix" in normalize_title(str(candidate.get("title") or "")) or "edit" in normalize_title(str(candidate.get("title") or ""))) else 0.0
+    total = 100 * (0.7 * bpm_score + 0.2 * key_score + 0.05 * dance_score + 0.03 * title_bonus + 0.02 * remix_bonus)
+    return {
+        "score": round(total, 2),
+        "bpm_delta": bpm_delta,
+        "normalized_bpm": normalized,
+        "reasons": [bpm_reason, key_reason],
+    }
+```
+
+## scripts/dj_tools.py:1537-1599 :: recommend_candidates
+```python
+def recommend_candidates(index_payload: dict[str, object], *, from_role: str, to_role: str, port: int = PORT, limit: int = 5) -> dict[str, object]:
+    roles = resolve_roles(port)
+    if from_role not in roles or to_role not in roles:
+        raise SystemExit("Both roles must be live")
+    _from_page, from_status = roles[from_role]
+    _to_page, to_status = roles[to_role]
+
+    from_live_title = str(from_status.get("playerBarTitle") or from_status.get("title") or "")
+    to_live_title = str(to_status.get("playerBarTitle") or to_status.get("title") or "")
+    source_record = find_record_by_live_title(index_payload, from_live_title)
+    target_record = find_record_by_live_title(index_payload, to_live_title)
+    if source_record is None:
+        raise SystemExit(f"Current {from_role} track not found in index: {from_live_title!r}")
+
+    source_title_norm = normalize_title(str(source_record.get("title") or ""))
+    target_title_norm = normalize_title(str(target_record.get("title") or "")) if target_record else ""
+
+    scored: list[dict[str, object]] = []
+    for candidate in index_payload["records"]:
+        if not isinstance(candidate, dict):
+            continue
+        candidate_title = str(candidate.get("title") or "")
+        candidate_norm = normalize_title(candidate_title)
+        if candidate_norm == source_title_norm:
+            continue
+        if target_title_norm and candidate_norm == target_title_norm:
+            continue
+        ranking = score_candidate(source_record, candidate)
+        scored.append(
+            {
+                "index": candidate.get("index"),
+                "title": candidate_title,
+                "subtitle": candidate.get("subtitle"),
+                "bpm": metric_bpm(candidate),
+                "key": metric_key(candidate),
+                "danceability": metric_danceability(candidate),
+                "suggested_entry_seconds": recommended_entry_seconds(candidate),
+                "score": ranking["score"],
+                "bpm_delta": ranking["bpm_delta"],
+                "normalized_bpm": ranking["normalized_bpm"],
+                "reasons": ranking["reasons"],
+            }
+        )
+
+    scored.sort(key=lambda item: (-float(item["score"]), abs(item["bpm_delta"] or 999), str(item["title"])))
+    return {
+        "from_role": from_role,
+        "to_role": to_role,
+        "from_track": {
+            "title": source_record.get("title"),
+            "subtitle": source_record.get("subtitle"),
+            "bpm": metric_bpm(source_record),
+            "key": metric_key(source_record),
+            "danceability": metric_danceability(source_record),
+        },
+        "to_current_track": {
+            "title": target_record.get("title"),
+            "subtitle": target_record.get("subtitle"),
+            "bpm": metric_bpm(target_record) if target_record else None,
+            "key": metric_key(target_record) if target_record else None,
+        } if target_record else None,
+        "recommendations": scored[:limit],
+    }
+```
+
+## scripts/dj_tools.py:1898-1927 :: summarize_transition_telemetry
+```python
+def summarize_transition_telemetry(telemetry: list[dict[str, float]], baseline_rms: float) -> dict[str, float]:
+    combined = [float(point.get("combined_rms", 0.0)) for point in telemetry if point.get("combined_rms") is not None]
+    if not combined:
+        return {
+            "target_rms": float(baseline_rms),
+            "min_ratio": 0.0,
+            "max_ratio": 0.0,
+            "avg_ratio": 0.0,
+            "mean_abs_error_ratio": 0.0,
+            "dip_penalty": 0.0,
+            "overshoot_penalty": 0.0,
+            "reward_score": 0.0,
+        }
+    target = max(1e-6, float(baseline_rms))
+    ratios = [value / target for value in combined]
+    errors = [abs(ratio - 1.0) for ratio in ratios]
+    mean_abs_error = sum(errors) / len(errors)
+    dip_penalty = sum(max(0.0, 1.0 - ratio) for ratio in ratios) / len(ratios)
+    overshoot_penalty = sum(max(0.0, ratio - 1.0) for ratio in ratios) / len(ratios)
+    reward = max(0.0, 100.0 - 55.0 * mean_abs_error - 30.0 * dip_penalty - 20.0 * overshoot_penalty)
+    return {
+        "target_rms": target,
+        "min_ratio": min(ratios),
+        "max_ratio": max(ratios),
+        "avg_ratio": sum(ratios) / len(ratios),
+        "mean_abs_error_ratio": mean_abs_error,
+        "dip_penalty": dip_penalty,
+        "overshoot_penalty": overshoot_penalty,
+        "reward_score": reward,
+    }
+```
+
+## scripts/dj_tools.py:1930-2017 :: save_transition_graph
+```python
+def save_transition_graph(telemetry: list[dict[str, float]], baseline_rms: float) -> dict[str, Path]:
+    TRANSITION_DIR.mkdir(parents=True, exist_ok=True)
+    stem = f"transition_{time.strftime('%Y%m%d_%H%M%S')}"
+    json_path = TRANSITION_DIR / f"{stem}.json"
+    png_path = TRANSITION_DIR / f"{stem}.png"
+    summary = summarize_transition_telemetry(telemetry, baseline_rms)
+    json_path.write_text(json.dumps({"target_rms": baseline_rms, "summary": summary, "telemetry": telemetry}, indent=2) + "\n")
+
+    if telemetry:
+        try:
+            import matplotlib.pyplot as plt  # type: ignore
+        except Exception:
+            script = f"""
+import json
+from pathlib import Path
+import matplotlib.pyplot as plt
+payload = json.loads(Path({str(json_path)!r}).read_text())
+telemetry = payload.get("telemetry", [])
+if not telemetry:
+    raise SystemExit(0)
+xs = [point["elapsed"] for point in telemetry]
+combined = [point["combined_rms"] for point in telemetry]
+target = [point["target_rms"] for point in telemetry]
+gain = [point["router_gain"] for point in telemetry]
+from_vol = [point["from_volume"] for point in telemetry]
+to_vol = [point["to_volume"] for point in telemetry]
+ratios = [c / max(1e-6, t) for c, t in zip(combined, target)]
+fig, axes = plt.subplots(3, 1, figsize=(8, 8), sharex=True)
+axes[0].plot(xs, combined, label="combined_rms", color="#0b84f3", linewidth=2)
+axes[0].plot(xs, target, label="target_rms", color="#f39c12", linestyle="--", linewidth=1.5)
+axes[0].set_ylabel("RMS")
+axes[0].legend(loc="upper right")
+axes[0].grid(alpha=0.25)
+axes[1].plot(xs, ratios, label="combined/target", color="#16a085", linewidth=2)
+axes[1].axhline(1.0, color="#e67e22", linestyle="--", linewidth=1.2)
+axes[1].set_ylabel("Ratio")
+axes[1].legend(loc="upper right")
+axes[1].grid(alpha=0.25)
+axes[2].plot(xs, from_vol, label="from_volume", color="#e74c3c", linewidth=2)
+axes[2].plot(xs, to_vol, label="to_volume", color="#27ae60", linewidth=2)
+axes[2].plot(xs, gain, label="router_gain", color="#8e44ad", linewidth=1.5)
+axes[2].set_ylabel("Control")
+axes[2].set_xlabel("Seconds")
+axes[2].legend(loc="upper right")
+axes[2].grid(alpha=0.25)
+fig.tight_layout()
+fig.savefig({str(png_path)!r}, dpi=160)
+plt.close(fig)
+"""
+            try:
+                subprocess.run(["python3", "-c", script], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            except Exception:
+                return {"json": json_path, "png": png_path}
+            return {"json": json_path, "png": png_path}
+        xs = [point["elapsed"] for point in telemetry]
+        combined = [point["combined_rms"] for point in telemetry]
+        target = [point["target_rms"] for point in telemetry]
+        gain = [point["router_gain"] for point in telemetry]
+        from_vol = [point["from_volume"] for point in telemetry]
+        to_vol = [point["to_volume"] for point in telemetry]
+        ratios = [c / max(1e-6, t) for c, t in zip(combined, target)]
+
+        fig, axes = plt.subplots(3, 1, figsize=(8, 8), sharex=True)
+        axes[0].plot(xs, combined, label="combined_rms", color="#0b84f3", linewidth=2)
+        axes[0].plot(xs, target, label="target_rms", color="#f39c12", linestyle="--", linewidth=1.5)
+        axes[0].set_ylabel("RMS")
+        axes[0].legend(loc="upper right")
+        axes[0].grid(alpha=0.25)
+
+        axes[1].plot(xs, ratios, label="combined/target", color="#16a085", linewidth=2)
+        axes[1].axhline(1.0, color="#e67e22", linestyle="--", linewidth=1.2)
+        axes[1].set_ylabel("Ratio")
+        axes[1].legend(loc="upper right")
+        axes[1].grid(alpha=0.25)
+
+        axes[2].plot(xs, from_vol, label="from_volume", color="#e74c3c", linewidth=2)
+        axes[2].plot(xs, to_vol, label="to_volume", color="#27ae60", linewidth=2)
+        axes[2].plot(xs, gain, label="router_gain", color="#8e44ad", linewidth=1.5)
+        axes[2].set_ylabel("Control")
+        axes[2].set_xlabel("Seconds")
+        axes[2].legend(loc="upper right")
+        axes[2].grid(alpha=0.25)
+
+        fig.tight_layout()
+        fig.savefig(png_path, dpi=160)
+        plt.close(fig)
+
+    return {"json": json_path, "png": png_path}
+```
+
+## scripts/dj_tools.py:2227-2234 :: analyze_role
+```python
+def analyze_role(role: str, seconds: float, port: int = PORT) -> dict[str, object]:
+    cdp = ChromeCDP(port)
+    roles = resolve_roles(port)
+    if role not in roles:
+        raise SystemExit(f"Role not found: {role}")
+    page, status = roles[role]
+    analysis = cdp.eval(page, analyze_media_script(seconds))
+    return {"role": role, "analysis": analysis, "status": status}
+```
+
+## scripts/dj_tools.py:2237-2243 :: extract_bpm
+```python
+def extract_bpm(analysis_payload: dict[str, object]) -> float | None:
+    bpm_payload = analysis_payload.get("bpm")
+    if isinstance(bpm_payload, dict):
+        value = bpm_payload.get("bpm")
+        if isinstance(value, (int, float)):
+            return float(value)
+    return None
+```
+
+## scripts/dj_tools.py:2246-2261 :: normalize_bpm_pair
+```python
+def normalize_bpm_pair(a: float | None, b: float | None) -> dict[str, float | None]:
+    if a is None or b is None:
+        return {"a": a, "b": b, "delta": None}
+    candidates = []
+    for ma in (0.5, 1.0, 2.0):
+        for mb in (0.5, 1.0, 2.0):
+            na = a * ma
+            nb = b * mb
+            delta = abs(na - nb)
+            if 70 <= na <= 180 and 70 <= nb <= 180:
+                candidates.append((delta, na, nb))
+    if not candidates:
+        delta = abs(a - b)
+        return {"a": a, "b": b, "delta": delta}
+    delta, na, nb = min(candidates, key=lambda item: item[0])
+    return {"a": na, "b": nb, "delta": delta}
+```
+
+## scripts/dj_tools.py:2264-2268 :: extract_energy
+```python
+def extract_energy(analysis_payload: dict[str, object]) -> float:
+    value = analysis_payload.get("rmsP95")
+    if isinstance(value, (int, float)):
+        return float(value)
+    return 0.0
+```
+
+## scripts/dj_tools.py:2271-2304 :: recommend_transition
+```python
+def recommend_transition(direct_analysis: dict[str, object], routed_analysis: dict[str, object]) -> dict[str, object]:
+    direct_bpm = extract_bpm(direct_analysis)
+    routed_bpm = extract_bpm(routed_analysis)
+    normalized = normalize_bpm_pair(direct_bpm, routed_bpm)
+    direct_energy = extract_energy(direct_analysis)
+    routed_energy = extract_energy(routed_analysis)
+    energy_delta = abs(direct_energy - routed_energy)
+    bpm_delta = normalized.get("delta")
+
+    if bpm_delta is None:
+        return {
+            "transition": "manual",
+            "reason": "missing BPM estimate",
+        }
+    if bpm_delta <= 3 and energy_delta <= 0.12:
+        return {
+            "transition": "bass-swap",
+            "reason": "close BPM and similar energy; phrase bass swap is safer than a hard cut",
+            "normalized_bpm": normalized,
+            "energy_delta": energy_delta,
+        }
+    if bpm_delta <= 6:
+        return {
+            "transition": "loop-roll-swap",
+            "reason": "moderate BPM gap; use creative cover transition",
+            "normalized_bpm": normalized,
+            "energy_delta": energy_delta,
+        }
+    return {
+        "transition": "power-off-swap",
+        "reason": "large BPM gap; abrupt reset transition is safer than blending",
+        "normalized_bpm": normalized,
+        "energy_delta": energy_delta,
+    }
+```
+
+## artifacts/dj/house_playlist_index.json
+```json
+{
+  "generated_at": "2026-04-09T23:35:19Z",
+  "role": "routed",
+  "playlist_count": 54,
+  "start_index": 0,
+  "stop_index": 54,
+  "records": [
+    {
+      "index": 0,
+      "title": "Katy Perry - Firework (Alesco Remix)",
+      "subtitle": "Alesco \u2022 Alesco",
+      "primary_artist": "Alesco",
+      "url": "https://music.youtube.com/watch?v=LaqoCAQqhI0&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Katy Perry - Firework (Alesco Remix) Alesco",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@katy-perry/firework",
+        "metrics": {
+          "title": "Firework",
+          "artist": null,
+          "key": "G\u266f/A\u266d",
+          "duration": "3:48",
+          "bpm": 124,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "low-confidence",
+        "match_score": 0.336,
+        "title_score": 0.42,
+        "artist_score": 0.0
+      },
+      "local_scan": {
+        "ok": true,
+        "title": "YouTube Music",
+        "currentTime": 7.616969,
+        "seconds": 2,
+        "avgRms": 0.04761872553415129,
+        "rmsP95": 0.06334666962182271,
+        "avgCentroidHz": 1612.5756851649614,
+        "fluxMean": 2142.2702702702704,
+        "bpm": {
+          "bpm": 109.0909090909091,
+          "confidence": 1.0911404028267684
+        }
+      }
+    },
+    {
+      "index": 1,
+      "title": "Mi Mi Mi",
+      "subtitle": "Serebro \u2022 Serebro \u2022 Mi Mi Mi \u2022 Mi Mi Mi",
+      "primary_artist": "Serebro",
+      "url": "https://music.youtube.com/watch?v=XUgZiEAAXVI&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Mi Mi Mi Serebro",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@serebro/mi-mi-mi",
+        "metrics": {
+          "title": "Mi Mi Mi",
+          "artist": null,
+          "key": "D",
+          "duration": "3:13",
+          "bpm": 126,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 2,
+      "title": "Say My Name",
+      "subtitle": "David Guetta \u2022 David Guetta \u2022 7 \u2022 7",
+      "primary_artist": "David Guetta",
+      "url": "https://music.youtube.com/watch?v=02KV2gnZ5X0&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Say My Name David Guetta",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@david-guetta/say-my-name-6d2f5b19-311d-462b-973a-e2c12f3ad552",
+        "metrics": {
+          "title": "Say My Name",
+          "artist": null,
+          "key": "A\u266f/B\u266d",
+          "duration": "3:19",
+          "bpm": 95,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 3,
+      "title": "crystallized (feat. In\u00e9z)",
+      "subtitle": "John Summit \u2022 John Summit \u2022 crystallized \u2022 crystallized",
+      "primary_artist": "John Summit",
+      "url": "https://music.youtube.com/watch?v=3c3iAzxzQFw&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "crystallized (feat. In\u00e9z) John Summit",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@john-summit/crystallized-feat-inez-ce4yz",
+        "metrics": {
+          "title": "crystallized (feat. In\u00e9z)",
+          "artist": null,
+          "key": "C\u266f/D\u266d",
+          "duration": "3:38",
+          "bpm": 128,
+          "energy_text": null,
+          "danceability_text": "somewhat danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 4,
+      "title": "The Days (NOTION Remix)",
+      "subtitle": "CHRYSTAL \u2022 CHRYSTAL \u2022 The Days (NOTION Remix) \u2022 The Days (NOTION Remix)",
+      "primary_artist": "CHRYSTAL",
+      "url": "https://music.youtube.com/watch?v=m5brBz2t4Vs&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "The Days (NOTION Remix) CHRYSTAL",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@chrystal/the-days-notion-remix-y5mci",
+        "metrics": {
+          "title": "The Days - NOTION Remix",
+          "artist": null,
+          "key": "F\u266f/G\u266d",
+          "duration": "3:53",
+          "bpm": 138,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 5,
+      "title": "Stereo Love",
+      "subtitle": "Edward Maya feat. Jigulina, Vika \u2022 Edward Maya feat. Jigulina, Vika \u2022 The Stereo Love Show \u2022 The Stereo Love Show",
+      "primary_artist": "Edward Maya feat. Jigulina, Vika",
+      "url": "https://music.youtube.com/watch?v=3wHyz7uUAO4&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Stereo Love Edward Maya feat. Jigulina, Vika",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@edward-maya/stereo-love---radio-edit",
+        "metrics": {
+          "title": "Stereo Love",
+          "artist": null,
+          "key": "A",
+          "duration": "3:05",
+          "bpm": 127,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 6,
+      "title": "I Need Your Love (feat. Ellie Goulding)",
+      "subtitle": "Calvin Harris \u2022 Calvin Harris \u2022 Halcyon Nights \u2022 Halcyon Nights",
+      "primary_artist": "Calvin Harris",
+      "url": "https://music.youtube.com/watch?v=e3atZ1OXfHU&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "I Need Your Love (feat. Ellie Goulding) Calvin Harris",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@calvin-harris/i-need-your-love-feat-ellie-goulding",
+        "metrics": {
+          "title": "I Need Your Love (feat. Ellie Goulding)",
+          "artist": null,
+          "key": "G\u266f/A\u266d",
+          "duration": "3:55",
+          "bpm": 125,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 7,
+      "title": "Solo (feat. Demi Lovato)",
+      "subtitle": "Clean Bandit \u2022 Clean Bandit \u2022 Solo \u2022 Solo",
+      "primary_artist": "Clean Bandit",
+      "url": "https://music.youtube.com/watch?v=GvdKeZO8IzM&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Solo (feat. Demi Lovato) Clean Bandit",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@clean-bandit/solo-feat-demi-lovato",
+        "metrics": {
+          "title": "Solo (feat. Demi Lovato)",
+          "artist": null,
+          "key": "B",
+          "duration": "3:43",
+          "bpm": 105,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 8,
+      "title": "Solo [Seeb Remix] (feat. Demi Lovato)",
+      "subtitle": "Clean Bandit \u2022 Clean Bandit \u2022 Solo (Seeb Remix) \u2022 Solo (Seeb Remix)",
+      "primary_artist": "Clean Bandit",
+      "url": "https://music.youtube.com/watch?v=LFtj3IaGfkU&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Solo [Seeb Remix] (feat. Demi Lovato) Clean Bandit",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@clean-bandit/solo-feat-demi-lovato---seeb-remix",
+        "metrics": {
+          "title": "Solo (feat. Demi Lovato) - Seeb Remix",
+          "artist": null,
+          "key": "B",
+          "duration": "3:14",
+          "bpm": 116,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "low-confidence",
+        "match_score": 0.6222,
+        "title_score": 0.7778,
+        "artist_score": 0.0
+      },
+      "local_scan": {
+        "ok": true,
+        "title": "YouTube Music",
+        "currentTime": 7.869003,
+        "seconds": 2,
+        "avgRms": 0.155041974058197,
+        "rmsP95": 0.27466984109261255,
+        "avgCentroidHz": 5765.894105790205,
+        "fluxMean": 11429.324324324325,
+        "bpm": {
+          "bpm": 120,
+          "confidence": 2.346676515194734
+        }
+      }
+    },
+    {
+      "index": 9,
+      "title": "Shut Up And Drive",
+      "subtitle": "Rihanna \u2022 Rihanna \u2022 Good Girl Gone Bad \u2022 Good Girl Gone Bad",
+      "primary_artist": "Rihanna",
+      "url": "https://music.youtube.com/watch?v=W-dVPdwVetU&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Shut Up And Drive Rihanna",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@rihanna/shut-up-and-drive",
+        "metrics": {
+          "title": "Shut Up And Drive",
+          "artist": null,
+          "key": "C\u266f/D\u266d",
+          "duration": "3:32",
+          "bpm": 133,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 10,
+      "title": "How Deep Is Your Love",
+      "subtitle": "Calvin Harris & Disciples \u2022 Calvin Harris \u2022 Disciples \u2022 How Deep Is Your Love \u2022 How Deep Is Your Love",
+      "primary_artist": "Calvin Harris & Disciples",
+      "url": "https://music.youtube.com/watch?v=o2eD7WNYqfQ&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "How Deep Is Your Love Calvin Harris & Disciples",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@calvin-harris/how-deep-is-your-love-5b9ae75a-b216-4ade-ae95-f12bc3422f9f",
+        "metrics": {
+          "title": "How Deep Is Your Love",
+          "artist": null,
+          "key": "B",
+          "duration": "3:32",
+          "bpm": 122,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 11,
+      "title": "Glad You Came",
+      "subtitle": "The Wanted \u2022 The Wanted \u2022 The Wanted (Special Edition) \u2022 The Wanted (Special Edition)",
+      "primary_artist": "The Wanted",
+      "url": "https://music.youtube.com/watch?v=XsMvL1uvl_o&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Glad You Came The Wanted",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@the-wanted/glad-you-came-d39f1b31-ce15-4731-b4c7-f9cc0f0ad76e",
+        "metrics": {
+          "title": "Glad You Came",
+          "artist": null,
+          "key": "G",
+          "duration": "3:18",
+          "bpm": 127,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 12,
+      "title": "Let's Be Friends",
+      "subtitle": "Emily Osment \u2022 Emily Osment \u2022 Fight Or Flight (Bonus Track Version) \u2022 Fight Or Flight (Bonus Track Version)",
+      "primary_artist": "Emily Osment",
+      "url": "https://music.youtube.com/watch?v=Q9s6vyrw-9o&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Let's Be Friends Emily Osment",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@emily-osment/let-s-be-friends",
+        "metrics": {
+          "title": "Let's Be Friends",
+          "artist": null,
+          "key": "E",
+          "duration": "3:01",
+          "bpm": 124,
+          "energy_text": null,
+          "danceability_text": "somewhat danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 13,
+      "title": "Ex's And Oh's (hardstyle) Slowed+Reverb",
+      "subtitle": "Mazuuu \u2022 Mazuuu",
+      "primary_artist": "Mazuuu",
+      "url": "https://music.youtube.com/watch?v=r9c6Zf4z_04&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Ex's And Oh's (hardstyle) Slowed+Reverb Mazuuu",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@prodarvee/exs-ohs-hardstyle-slowed-dgn25",
+        "metrics": {
+          "title": "Ex's & Oh's Hardstyle - Slowed",
+          "artist": null,
+          "key": "F",
+          "duration": "2:04",
+          "bpm": 162,
+          "energy_text": null,
+          "danceability_text": "somewhat danceable",
+          "time_signature_beats": 4
+        },
+        "status": "low-confidence",
+        "match_score": 0.7115,
+        "title_score": 0.8894,
+        "artist_score": 0.0
+      },
+      "local_scan": {
+        "ok": true,
+        "title": "YouTube Music",
+        "currentTime": 9.907476,
+        "seconds": 2,
+        "avgRms": 0.12432155500838468,
+        "rmsP95": 0.20578763749617549,
+        "avgCentroidHz": 5580.463507120761,
+        "fluxMean": 8161.972972972973,
+        "bpm": {
+          "bpm": 133.33333333333334,
+          "confidence": 4.433719647535616
+        }
+      }
+    },
+    {
+      "index": 14,
+      "title": "Ex's & Oh's",
+      "subtitle": "Elle King \u2022 Elle King \u2022 Love Stuff \u2022 Love Stuff",
+      "primary_artist": "Elle King",
+      "url": "https://music.youtube.com/watch?v=QyeT_pAPgwg&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Ex's & Oh's Elle King",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@elle-king/ex-s-oh-s",
+        "metrics": {
+          "title": "Ex's & Oh's",
+          "artist": null,
+          "key": "G",
+          "duration": "3:22",
+          "bpm": 140,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 15,
+      "title": "nobody\u2019s business (sped up) ~ rihanna",
+      "subtitle": "iiluvsua \u2022 iiluvsua",
+      "primary_artist": "iiluvsua",
+      "url": "https://music.youtube.com/watch?v=R7i78VUd4B0&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "nobody\u2019s business (sped up) ~ rihanna iiluvsua",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@rihanna/nobody-s-business-568ab431-0302-4bff-abc8-2f8f2bfc2d9e",
+        "metrics": {
+          "title": "Nobody's Business",
+          "artist": null,
+          "key": "C\u266f/D\u266d",
+          "duration": "3:36",
+          "bpm": 109,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "low-confidence",
+        "match_score": 0.4935,
+        "title_score": 0.6169,
+        "artist_score": 0.0
+      },
+      "local_scan": {
+        "ok": true,
+        "title": "YouTube Music",
+        "currentTime": 12.023645,
+        "seconds": 2,
+        "avgRms": 0.07438682899948487,
+        "rmsP95": 0.15999399657056856,
+        "avgCentroidHz": 3819.7098100020307,
+        "fluxMean": 8044.972972972973,
+        "bpm": {
+          "bpm": 100,
+          "confidence": 1.7533047601851273
+        }
+      }
+    },
+    {
+      "index": 16,
+      "title": "White Tiger (Cat Carpenters Remix)",
+      "subtitle": "Izzy Bizu \u2022 Izzy Bizu \u2022 White Tiger (Cat Carpenters Remix) \u2022 White Tiger (Cat Carpenters Remix)",
+      "primary_artist": "Izzy Bizu",
+      "url": "https://music.youtube.com/watch?v=JGGZkJ-sCjI&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "White Tiger (Cat Carpenters Remix) Izzy Bizu",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@izzy-bizu/white-tiger---cat-carpenters-remix",
+        "metrics": {
+          "title": "White Tiger - Cat Carpenters Remix",
+          "artist": null,
+          "key": "D",
+          "duration": "2:45",
+          "bpm": 124,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 17,
+      "title": "You Right",
+      "subtitle": "Doja Cat & The Weeknd \u2022 Doja Cat \u2022 The Weeknd \u2022 Planet Her \u2022 Planet Her",
+      "primary_artist": "Doja Cat & The Weeknd",
+      "url": "https://music.youtube.com/watch?v=fdrjPRnTYC0&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "You Right Doja Cat & The Weeknd",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@doja-cat/you-right-M37Gx25sJK",
+        "metrics": {
+          "title": "You Right",
+          "artist": null,
+          "key": "G\u266f/A\u266d",
+          "duration": "3:06",
+          "bpm": 129,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 18,
+      "title": "Don\u2019t Close Your Eyes",
+      "subtitle": "SMOKES \u2022 SMOKES \u2022 Don\u2019t Close Your Eyes \u2022 Don\u2019t Close Your Eyes",
+      "primary_artist": "SMOKES",
+      "url": "https://music.youtube.com/watch?v=lhr32HDIxs4&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Don\u2019t Close Your Eyes SMOKES",
+        "source": "SongBPM",
+        "url": "https://songbpm.com/@smokes/dont-close-your-eyes-mseze",
+        "metrics": {
+          "title": "Don\u2019t Close Your Eyes",
+          "artist": null,
+          "key": "G\u266f/A\u266d",
+          "duration": "2:57",
+          "bpm": 132,
+          "energy_text": null,
+          "danceability_text": "very danceable",
+          "time_signature_beats": 4
+        },
+        "status": "ok",
+        "match_score": 0.8,
+        "title_score": 1.0,
+        "artist_score": 0.0
+      },
+      "local_scan": null
+    },
+    {
+      "index": 19,
+      "title": "Sweet Disposition (John Summit & Silver Panda Remix)",
+      "subtitle": "The Temper Trap \u2022 The Temper Trap \u2022 Sweet Disposition (John Summit & Silver Panda Remix) \u2022 Sweet Disposition (John Summit & Silver Panda Remix)",
+      "primary_artist": "The Temper Trap",
+      "url": "https://music.youtube.com/watch?v=1eTaSkHRnFI&list=PLJkdY-GZIkG6rpj7LToAfHA1dY77SRQkn",
+      "online": {
+        "query": "Sweet Dispo
+```

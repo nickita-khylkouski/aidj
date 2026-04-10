@@ -1,0 +1,35 @@
+{
+  "started_at": 1775788300.6088252,
+  "workers": [
+    {
+      "file": "01_audio_architecture.md",
+      "pid": 91802,
+      "prompt_path": "/Users/nickita/.superset/worktrees/start/second-handstand/artifacts/dj_audits/opus_2026-04-09_v2/context/01_audio_architecture.md.prompt.txt"
+    },
+    {
+      "file": "02_browser_control_and_state.md",
+      "pid": 91803,
+      "prompt_path": "/Users/nickita/.superset/worktrees/start/second-handstand/artifacts/dj_audits/opus_2026-04-09_v2/context/02_browser_control_and_state.md.prompt.txt"
+    },
+    {
+      "file": "03_transition_logic.md",
+      "pid": 91805,
+      "prompt_path": "/Users/nickita/.superset/worktrees/start/second-handstand/artifacts/dj_audits/opus_2026-04-09_v2/context/03_transition_logic.md.prompt.txt"
+    },
+    {
+      "file": "04_signal_analysis_and_scoring.md",
+      "pid": 91807,
+      "prompt_path": "/Users/nickita/.superset/worktrees/start/second-handstand/artifacts/dj_audits/opus_2026-04-09_v2/context/04_signal_analysis_and_scoring.md.prompt.txt"
+    },
+    {
+      "file": "05_hardware_and_pioneer_integration.md",
+      "pid": 91809,
+      "prompt_path": "/Users/nickita/.superset/worktrees/start/second-handstand/artifacts/dj_audits/opus_2026-04-09_v2/context/05_hardware_and_pioneer_integration.md.prompt.txt"
+    },
+    {
+      "file": "06_operational_robustness_and_cli.md",
+      "pid": 91811,
+      "prompt_path": "/Users/nickita/.superset/worktrees/start/second-handstand/artifacts/dj_audits/opus_2026-04-09_v2/context/06_operational_robustness_and_cli.md.prompt.txt"
+    }
+  ]
+}

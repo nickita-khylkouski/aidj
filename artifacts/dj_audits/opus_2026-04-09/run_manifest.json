@@ -1,0 +1,29 @@
+{
+  "started_at": 1775787940.146899,
+  "workers": [
+    {
+      "file": "01_audio_architecture.md",
+      "pid": 97719
+    },
+    {
+      "file": "02_browser_control_and_state.md",
+      "pid": 97721
+    },
+    {
+      "file": "03_transition_logic.md",
+      "pid": 97725
+    },
+    {
+      "file": "04_signal_analysis_and_scoring.md",
+      "pid": 97731
+    },
+    {
+      "file": "05_hardware_and_pioneer_integration.md",
+      "pid": 97736
+    },
+    {
+      "file": "06_operational_robustness_and_cli.md",
+      "pid": 97742
+    }
+  ]
+}

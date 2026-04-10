@@ -1,0 +1,1861 @@
+You are Claude Opus acting as one member of a 6-agent technical audit team reviewing a local DJ tooling stack.
+
+Instructions:
+- Produce a very technical audit in Markdown.
+- Focus on logical errors, race conditions, architecture problems, bad assumptions, edge cases, and things that could go wrong but are still in scope.
+- Cite exact file paths and function names from the provided excerpts.
+- Explain why each issue matters and how it could fail in practice.
+- Prefer findings over compliments.
+- Do not suggest unrelated product ideas.
+- Do not write code patches; write an audit report.
+- Start with a section called Findings.
+- For each finding, include Severity, Evidence, Why it fails, and Recommended fix direction.
+- End with Residual Risks.
+
+Lens:
+Audit CLI ergonomics, process management, relay lifecycle, stale state, logging, debugging support, reproducibility, and operational failure modes in repeated live use.
+
+Code context:
+## scripts/dj_tools.py:2031-2037 :: read_router_pid
+```python
+def read_router_pid(pidfile: Path = ROUTER_PIDFILE) -> int | None:
+    if not pidfile.exists():
+        return None
+    try:
+        return int(pidfile.read_text().strip())
+    except Exception:
+        return None
+```
+
+## scripts/dj_tools.py:2040-2047 :: router_running
+```python
+def router_running(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+```
+
+## scripts/dj_tools.py:2050-2112 :: start_router_process
+```python
+def start_router_process(
+    *,
+    input_label: str,
+    pair: str,
+    blocksize: int,
+    latency: str,
+    gain: float,
+    delay_seconds: float,
+    low_gain: float,
+    mid_gain: float,
+    high_gain: float,
+    pidfile: Path,
+    logfile: Path,
+    control_file: Path,
+) -> dict[str, object]:
+    pid = read_router_pid(pidfile)
+    if router_running(pid):
+        os.kill(pid, signal.SIGTERM)
+        time.sleep(0.2)
+
+    cmd = [
+        sys.executable,
+        str(SCRIPT_DIR / "djm_router.py"),
+        "route",
+        "--input",
+        input_label,
+        "--pair",
+        pair,
+        "--blocksize",
+        str(blocksize),
+        "--latency",
+        latency,
+        "--gain",
+        str(gain),
+        "--delay-seconds",
+        str(delay_seconds),
+        "--low-gain",
+        str(low_gain),
+        "--mid-gain",
+        str(mid_gain),
+        "--high-gain",
+        str(high_gain),
+        "--control-file",
+        str(control_file),
+    ]
+    write_router_control(
+        gain=gain,
+        low_gain=low_gain,
+        mid_gain=mid_gain,
+        high_gain=high_gain,
+        control_path=control_file,
+    )
+    with logfile.open("ab") as log:
+        process = subprocess.Popen(  # noqa: S603
+            cmd,
+            cwd=str(SCRIPT_DIR.parent),
+            stdout=log,
+            stderr=log,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    pidfile.write_text(str(process.pid))
+    return {"ok": True, "pid": process.pid, "log": str(logfile), "cmd": cmd}
+```
+
+## scripts/dj_tools.py:2115-2134 :: command_routed_start
+```python
+def command_routed_start(args: argparse.Namespace) -> None:
+    print(
+        json.dumps(
+            start_router_process(
+                input_label=ROUTED_LABEL,
+                pair=args.pair,
+                blocksize=args.blocksize,
+                latency=args.latency,
+                gain=args.gain,
+                delay_seconds=args.delay_seconds,
+                low_gain=args.low_gain,
+                mid_gain=args.mid_gain,
+                high_gain=args.high_gain,
+                pidfile=ROUTER_PIDFILE,
+                logfile=ROUTER_LOG,
+                control_file=ROUTER_CONTROL,
+            ),
+            indent=2,
+        )
+    )
+```
+
+## scripts/dj_tools.py:2137-2145 :: command_routed_stop
+```python
+def command_routed_stop(args: argparse.Namespace) -> None:
+    pid = read_router_pid(ROUTER_PIDFILE)
+    if not router_running(pid):
+        print(json.dumps({"ok": True, "message": "router not running"}, indent=2))
+        return
+    os.kill(pid, signal.SIGTERM)
+    ROUTER_PIDFILE.unlink(missing_ok=True)
+    ROUTER_CONTROL.unlink(missing_ok=True)
+    print(json.dumps({"ok": True, "stopped_pid": pid}, indent=2))
+```
+
+## scripts/dj_tools.py:2148-2162 :: command_routed_status
+```python
+def command_routed_status(args: argparse.Namespace) -> None:
+    pid = read_router_pid(ROUTER_PIDFILE)
+    payload = {
+        "pid": pid,
+        "running": router_running(pid),
+        "log": str(ROUTER_LOG),
+    }
+    if ROUTER_LOG.exists():
+        payload["log_tail"] = ROUTER_LOG.read_text()[-1000:]
+    if ROUTER_CONTROL.exists():
+        try:
+            payload["control"] = json.loads(ROUTER_CONTROL.read_text())
+        except Exception:
+            payload["control"] = ROUTER_CONTROL.read_text()
+    print(json.dumps(payload, indent=2))
+```
+
+## scripts/dj_tools.py:2179-2195 :: command_direct_relay_start
+```python
+def command_direct_relay_start(args: argparse.Namespace) -> None:
+    payload = start_router_process(
+        input_label=DIRECT_RELAY_LABEL,
+        pair=args.pair,
+        blocksize=args.blocksize,
+        latency=args.latency,
+        gain=args.gain,
+        delay_seconds=args.delay_seconds,
+        low_gain=1.0,
+        mid_gain=1.0,
+        high_gain=1.0,
+        pidfile=DIRECT_ROUTER_PIDFILE,
+        logfile=DIRECT_ROUTER_LOG,
+        control_file=DIRECT_ROUTER_CONTROL,
+    )
+    reapply_role_controls("direct", port=args.port)
+    print(json.dumps(payload, indent=2))
+```
+
+## scripts/dj_tools.py:2198-2207 :: command_direct_relay_stop
+```python
+def command_direct_relay_stop(args: argparse.Namespace) -> None:
+    pid = read_router_pid(DIRECT_ROUTER_PIDFILE)
+    if not router_running(pid):
+        print(json.dumps({"ok": True, "message": "direct relay not running"}, indent=2))
+        return
+    os.kill(pid, signal.SIGTERM)
+    DIRECT_ROUTER_PIDFILE.unlink(missing_ok=True)
+    DIRECT_ROUTER_CONTROL.unlink(missing_ok=True)
+    reapply_role_controls("direct", port=args.port)
+    print(json.dumps({"ok": True, "stopped_pid": pid}, indent=2))
+```
+
+## scripts/dj_tools.py:2210-2224 :: command_direct_relay_status
+```python
+def command_direct_relay_status(args: argparse.Namespace) -> None:
+    pid = read_router_pid(DIRECT_ROUTER_PIDFILE)
+    payload = {
+        "pid": pid,
+        "running": router_running(pid),
+        "log": str(DIRECT_ROUTER_LOG),
+    }
+    if DIRECT_ROUTER_LOG.exists():
+        payload["log_tail"] = DIRECT_ROUTER_LOG.read_text()[-1000:]
+    if DIRECT_ROUTER_CONTROL.exists():
+        try:
+            payload["control"] = json.loads(DIRECT_ROUTER_CONTROL.read_text())
+        except Exception:
+            payload["control"] = DIRECT_ROUTER_CONTROL.read_text()
+    print(json.dumps(payload, indent=2))
+```
+
+## scripts/dj_tools.py:2377-2445 :: command_build_index
+```python
+def command_build_index(args: argparse.Namespace) -> None:
+    all_tracks, status = playlist_tracks_for_role(args.role, port=args.port)
+    start = max(0, args.start_index)
+    stop = len(all_tracks) if args.limit is None else min(len(all_tracks), start + args.limit)
+    target_tracks = all_tracks[start:stop]
+    current_title = str(status.get("playerBarTitle") or status.get("title", "")).replace(" | YouTube Music", "").strip()
+    original_index = None
+    for track in all_tracks:
+        if isinstance(track, dict) and track.get("title") == current_title:
+            original_index = int(track["index"])
+            break
+
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    records: list[dict[str, object]] = []
+    for track in target_tracks:
+        record = {
+            "index": track.get("index"),
+            "title": track.get("title"),
+            "subtitle": track.get("subtitle"),
+            "primary_artist": primary_artist(track),
+            "url": track.get("url"),
+            "online": None,
+            "local_scan": None,
+        }
+        try:
+            online = resolve_online_track_metadata(track)
+        except Exception as exc:
+            online = {"status": "error", "error": str(exc), "query": str(track.get("title") or "")}
+        record["online"] = online
+
+        need_local = args.scan_missing and (not isinstance(online, dict) or online.get("status") != "ok")
+        if need_local:
+            choose_role_track(args.role, index=int(track["index"]), settle_seconds=args.settle_seconds, port=args.port)
+            analysis_payload = analyze_role(args.role, args.seconds, port=args.port)
+            analysis = analysis_payload.get("analysis") if isinstance(analysis_payload.get("analysis"), dict) else {}
+            record["local_scan"] = analysis
+
+        records.append(record)
+        if args.pause_between > 0:
+            time.sleep(args.pause_between)
+
+    restored = None
+    if original_index is not None and args.restore_original:
+        restored = choose_role_track(args.role, index=original_index, settle_seconds=args.settle_seconds, port=args.port)
+
+    payload = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "role": args.role,
+        "playlist_count": len(all_tracks),
+        "start_index": start,
+        "stop_index": stop,
+        "records": records,
+        "restored": restored,
+    }
+    output_path.write_text(json.dumps(payload, indent=2) + "\n")
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "output": str(output_path),
+                "record_count": len(records),
+                "online_ok": sum(1 for record in records if isinstance(record.get("online"), dict) and record["online"].get("status") == "ok"),
+                "online_missing": sum(1 for record in records if isinstance(record.get("online"), dict) and record["online"].get("status") != "ok"),
+            },
+            indent=2,
+        )
+    )
+```
+
+## scripts/dj_tools.py:2620-2667 :: command_prewarm
+```python
+def command_prewarm(args: argparse.Namespace) -> None:
+    payload = load_index(Path(args.index_path))
+    source_record, source_status = current_track_record_for_role(args.from_role, port=args.port, index_payload=payload)
+    recommendation = recommend_candidates(
+        payload,
+        from_role=args.from_role,
+        to_role=args.to_role,
+        port=args.port,
+        limit=max(1, args.limit),
+    )
+    prepared: list[dict[str, object]] = []
+    analyze_track_structure(source_record)
+    if args.prepare_stems:
+        analyze_prepared_stems(source_record)
+    for candidate in recommendation.get("recommendations", []):
+        if not isinstance(candidate, dict):
+            continue
+        index_value = candidate.get("index")
+        if not isinstance(index_value, int):
+            continue
+        record = next((item for item in payload["records"] if isinstance(item, dict) and int(item.get("index", -1)) == index_value), None)
+        if not isinstance(record, dict):
+            continue
+        structure = analyze_track_structure(record)
+        stems_ready = False
+        if args.prepare_stems:
+            analyze_prepared_stems(record)
+            stems_ready = True
+        prepared.append(
+            {
+                "title": record.get("title"),
+                "index": record.get("index"),
+                "suggested_entry_seconds": recommended_entry_seconds(record),
+                "structure_duration_seconds": ((structure.get("analysis") or {}) if isinstance(structure, dict) else {}).get("duration_seconds"),
+                "stems_prepared": stems_ready,
+                "score": candidate.get("score"),
+            }
+        )
+    print(
+        json.dumps(
+            {
+                "source_track": source_record,
+                "source_status": source_status,
+                "prepared_candidates": prepared,
+            },
+            indent=2,
+        )
+    )
+```
+
+## scripts/dj_tools.py:3243-3262 :: command_watch
+```python
+def command_watch(args: argparse.Namespace) -> None:
+    start = time.monotonic()
+    samples: list[dict[str, object]] = []
+    while True:
+        elapsed = time.monotonic() - start
+        snapshot: dict[str, object] = {"elapsed": round(elapsed, 3)}
+        roles = resolve_roles(args.port)
+        for role, (_page, status) in roles.items():
+            snapshot[role] = {
+                "title": status.get("title"),
+                "currentTime": status.get("currentTime"),
+                "volume": status.get("volume"),
+                "playbackRate": status.get("playbackRate"),
+                "paused": status.get("paused"),
+            }
+        samples.append(snapshot)
+        if elapsed >= args.seconds:
+            break
+        time.sleep(args.interval)
+    print(json.dumps(samples, indent=2))
+```
+
+## scripts/dj_tools.py:3265-3499 :: build_parser
+```python
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    status = sub.add_parser("status")
+    status.add_argument("--port", type=int, default=PORT)
+    status.set_defaults(func=command_status)
+
+    hot = sub.add_parser("hot", help="Set one role hot and the other silent")
+    hot.add_argument("role", choices=["direct", "routed"])
+    hot.add_argument("--port", type=int, default=PORT)
+    hot.set_defaults(func=command_hot)
+
+    lock_queue = sub.add_parser("lock-queue", help="Force repeat/shuffle into the stable queue state")
+    lock_queue.add_argument("--role", choices=["direct", "routed"], required=True)
+    lock_queue.add_argument("--port", type=int, default=PORT)
+    lock_queue.set_defaults(func=command_lock_queue)
+
+    playlist = sub.add_parser("playlist", help="List playlist tracks visible in one live role")
+    playlist.add_argument("--role", choices=["direct", "routed"], required=True)
+    playlist.add_argument("--port", type=int, default=PORT)
+    playlist.set_defaults(func=command_playlist)
+
+    choose = sub.add_parser("choose", help="Choose a playlist track in one live role by title or index")
+    choose.add_argument("--role", choices=["direct", "routed"], required=True)
+    choose.add_argument("--title", help="Case-insensitive title substring")
+    choose.add_argument("--index", type=int, help="Visible playlist index")
+    choose.add_argument("--settle-seconds", type=float, default=1.5)
+    choose.add_argument("--port", type=int, default=PORT)
+    choose.set_defaults(func=command_choose)
+
+    transport = sub.add_parser("transport", help="Play/pause/next/prev/seek on one live role")
+    transport.add_argument("--role", choices=["direct", "routed"], required=True)
+    transport.add_argument("--action", choices=["play", "pause", "next", "prev", "seek-abs", "seek-rel"], required=True)
+    transport.add_argument("--seconds", type=float, help="Used for seek-abs/seek-rel")
+    transport.add_argument("--settle-seconds", type=float, default=0.8)
+    transport.add_argument("--port", type=int, default=PORT)
+    transport.set_defaults(func=command_transport)
+
+    fade = sub.add_parser("fade", help="Fade between the live direct/routed tabs by role")
+    fade.add_argument("--from-role", choices=["direct", "routed"], required=True)
+    fade.add_argument("--to-role", choices=["direct", "routed"], required=True)
+    fade.add_argument("--mode", choices=["staged", "crossfade"], default="staged")
+    fade.add_argument("--seconds", type=float, default=12.0)
+    fade.add_argument("--steps", type=int, default=48)
+    fade.add_argument("--port", type=int, default=PORT)
+    fade.set_defaults(func=command_fade)
+
+    simple_transition = sub.add_parser("simple-transition", help="Do a dumb reliable fade with minimal logic")
+    simple_transition.add_argument("--from-role", choices=["direct", "routed"])
+    simple_transition.add_argument("--to-role", choices=["direct", "routed"])
+    simple_transition.add_argument("--mode", choices=["staged", "crossfade"], default="crossfade")
+    simple_transition.add_argument("--seconds", type=float, default=2.2)
+    simple_transition.add_argument("--steps", type=int, default=24)
+    simple_transition.add_argument("--ready-timeout", type=float, default=3.0)
+    simple_transition.add_argument("--port", type=int, default=PORT)
+    simple_transition.set_defaults(func=command_simple_transition)
+
+    routed_start = sub.add_parser("routed-start", help="Start the routed BlackHole -> DJM leg with FX")
+    routed_start.add_argument("--pair", default="5/6")
+    routed_start.add_argument("--blocksize", type=int, default=1024)
+    routed_start.add_argument("--latency", choices=["low", "high"], default="high")
+    routed_start.add_argument("--gain", type=float, default=1.35)
+    routed_start.add_argument("--delay-seconds", type=float, default=0.0)
+    routed_start.add_argument("--low-gain", type=float, default=1.0)
+    routed_start.add_argument("--mid-gain", type=float, default=1.0)
+    routed_start.add_argument("--high-gain", type=float, default=1.0)
+    routed_start.set_defaults(func=command_routed_start)
+
+    routed_stop = sub.add_parser("routed-stop")
+    routed_stop.set_defaults(func=command_routed_stop)
+
+    routed_status = sub.add_parser("routed-status")
+    routed_status.set_defaults(func=command_routed_status)
+
+    routed_set = sub.add_parser("routed-set-fx", help="Update live gain/EQ on the routed leg")
+    routed_set.add_argument("--gain", type=float)
+    routed_set.add_argument("--low-gain", type=float)
+    routed_set.add_argument("--mid-gain", type=float)
+    routed_set.add_argument("--high-gain", type=float)
+    routed_set.set_defaults(func=command_routed_set_fx)
+
+    direct_relay_start = sub.add_parser("direct-relay-start", help="Start the matched-latency direct leg via BlackHole 16ch -> DJM")
+    direct_relay_start.add_argument("--pair", default="1/2")
+    direct_relay_start.add_argument("--blocksize", type=int, default=1024)
+    direct_relay_start.add_argument("--latency", choices=["low", "high"], default="high")
+    direct_relay_start.add_argument("--gain", type=float, default=1.0)
+    direct_relay_start.add_argument("--delay-seconds", type=float, default=0.0)
+    direct_relay_start.add_argument("--port", type=int, default=PORT)
+    direct_relay_start.set_defaults(func=command_direct_relay_start)
+
+    direct_relay_stop = sub.add_parser("direct-relay-stop")
+    direct_relay_stop.add_argument("--port", type=int, default=PORT)
+    direct_relay_stop.set_defaults(func=command_direct_relay_stop)
+
+    direct_relay_status = sub.add_parser("direct-relay-status")
+    direct_relay_status.set_defaults(func=command_direct_relay_status)
+
+    analyze = sub.add_parser("analyze", help="Analyze current direct/routed roles")
+    analyze.add_argument("--seconds", type=float, default=6.0)
+    analyze.add_argument("--port", type=int, default=PORT)
+    analyze.set_defaults(func=command_analyze)
+
+    scan_bpm = sub.add_parser("scan-bpm", help="Scan visible playlist tracks for rough BPM on one role")
+    scan_bpm.add_argument("--role", choices=["direct", "routed"], required=True)
+    scan_bpm.add_argument("--start-index", type=int, default=0)
+    scan_bpm.add_argument("--limit", type=int, help="How many tracks to scan from the visible playlist")
+    scan_bpm.add_argument("--seconds", type=float, default=5.0, help="Analyze this many seconds per track")
+    scan_bpm.add_argument("--settle-seconds", type=float, default=1.5)
+    scan_bpm.add_argument("--port", type=int, default=PORT)
+    scan_bpm.set_defaults(func=command_scan_bpm)
+
+    build_index = sub.add_parser("build-index", help="Build a saved playlist index with online BPM metadata")
+    build_index.add_argument("--role", choices=["direct", "routed"], required=True)
+    build_index.add_argument("--output", default=str(DEFAULT_INDEX_PATH))
+    build_index.add_argument("--start-index", type=int, default=0)
+    build_index.add_argument("--limit", type=int, help="How many playlist rows to index")
+    build_index.add_argument("--scan-missing", action="store_true", help="Run local BPM scan when online lookup fails")
+    build_index.add_argument("--seconds", type=float, default=5.0, help="Analyze this many seconds for local fallback scans")
+    build_index.add_argument("--settle-seconds", type=float, default=1.5)
+    build_index.add_argument("--pause-between", type=float, default=0.0)
+    build_index.add_argument("--restore-original", action="store_true", default=True)
+    build_index.add_argument("--port", type=int, default=PORT)
+    build_index.set_defaults(func=command_build_index)
+
+    recommend_next = sub.add_parser("recommend-next", help="Recommend better next songs from the saved playlist index")
+    recommend_next.add_argument("--from-role", choices=["direct", "routed"], required=True)
+    recommend_next.add_argument("--to-role", choices=["direct", "routed"], required=True)
+    recommend_next.add_argument("--index-path", default=str(DEFAULT_INDEX_PATH))
+    recommend_next.add_argument("--limit", type=int, default=5)
+    recommend_next.add_argument("--port", type=int, default=PORT)
+    recommend_next.set_defaults(func=command_recommend_next)
+
+    choose_best = sub.add_parser("choose-best-next", help="Switch the target role to the best recommended next song")
+    choose_best.add_argument("--from-role", choices=["direct", "routed"], required=True)
+    choose_best.add_argument("--to-role", choices=["direct", "routed"], required=True)
+    choose_best.add_argument("--index-path", default=str(DEFAULT_INDEX_PATH))
+    choose_best.add_argument("--limit", type=int, default=5)
+    choose_best.add_argument("--min-score", type=float, default=45.0)
+    choose_best.add_argument("--auto-cue", action="store_true")
+    choose_best.add_argument("--settle-seconds", type=float, default=1.5)
+    choose_best.add_argument("--port", type=int, default=PORT)
+    choose_best.set_defaults(func=command_choose_best_next)
+
+    stem_prep = sub.add_parser("stem-prep", help="Download, separate, and analyze stems for a playlist/current track")
+    stem_prep.add_argument("--role", choices=["direct", "routed"], required=True)
+    stem_prep.add_argument("--title", help="Prep a specific visible playlist title without changing the live deck")
+    stem_prep.add_argument("--index", type=int, help="Prep a specific visible playlist index without changing the live deck")
+    stem_prep.add_argument("--index-path", default=str(DEFAULT_INDEX_PATH))
+    stem_prep.add_argument("--port", type=int, default=PORT)
+    stem_prep.set_defaults(func=command_stem_prep)
+
+    stem_status = sub.add_parser("stem-status", help="Show cached stem assets and metadata for a playlist/current track")
+    stem_status.add_argument("--role", choices=["direct", "routed"], required=True)
+    stem_status.add_argument("--title")
+    stem_status.add_argument("--index", type=int)
+    stem_status.add_argument("--index-path", default=str(DEFAULT_INDEX_PATH))
+    stem_status.add_argument("--port", type=int, default=PORT)
+    stem_status.set_defaults(func=command_stem_status)
+
+    detect_windows = sub.add_parser("detect-transition-windows", help="Detect structural transition windows between the live tracks")
+    detect_windows.add_argument("--from-role", choices=["direct", "routed"], required=True)
+    detect_windows.add_argument("--to-role", choices=["direct", "routed"], required=True)
+    detect_windows.add_argument("--index-path", default=str(DEFAULT_INDEX_PATH))
+    detect_windows.add_argument("--prepare-stems", action="store_true", help="Run stem prep on the target track first for better entry scoring")
+    detect_windows.add_argument("--port", type=int, default=PORT)
+    detect_windows.set_defaults(func=command_detect_transition_windows)
+
+    prewarm = sub.add_parser("prewarm", help="Precompute structure/stem analysis for the hot deck and likely next songs")
+    prewarm.add_argument("--from-role", choices=["direct", "routed"], required=True)
+    prewarm.add_argument("--to-role", choices=["direct", "routed"], required=True)
+    prewarm.add_argument("--index-path", default=str(DEFAULT_INDEX_PATH))
+    prewarm.add_argument("--limit", type=int, default=4)
+    prewarm.add_argument("--prepare-stems", action="store_true")
+    prewarm.add_argument("--port", type=int, default=PORT)
+    prewarm.set_defaults(func=command_prewarm)
+
+    stem_render = sub.add_parser("stem-render", help="Render a stem mix preset such as instrumental or drums-bass")
+    stem_render.add_argument("--role", choices=["direct", "routed"], required=True)
+    stem_render.add_argument("--title")
+    stem_render.add_argument("--index", type=int)
+    stem_render.add_argument("--index-path", default=str(DEFAULT_INDEX_PATH))
+    stem_render.add_argument("--preset", choices=["instrumental", "drums-bass", "drums-only", "acapella", "no-bass"], default="instrumental")
+    stem_render.add_argument("--vocals", type=float)
+    stem_render.add_argument("--drums", type=float)
+    stem_render.add_argument("--bass", type=float)
+    stem_render.add_argument("--other", type=float)
+    stem_render.add_argument("--port", type=int, default=PORT)
+    stem_render.set_defaults(func=command_stem_render)
+
+    assist = sub.add_parser("assist", help="Analyze, optionally wait for a phrase boundary, then mix")
+    assist.add_argument("--from-role", choices=["direct", "routed"], required=True)
+    assist.add_argument("--to-role", choices=["direct", "routed"], required=True)
+    assist.add_argument("--mode", choices=["auto", "staged", "crossfade"], default="auto")
+    assist.add_argument("--seconds", type=float, default=12.0)
+    assist.add_argument("--steps", type=int, default=48)
+    assist.add_argument("--analyze-seconds", type=float, default=6.0)
+    assist.add_argument("--wait-phrase", action="store_true")
+    assist.add_argument("--phrase-beats", type=int, default=8)
+    assist.add_argument("--incoming-low-gain", type=float, default=0.45)
+    assist.add_argument("--index-path", default=str(DEFAULT_INDEX_PATH))
+    assist.add_argument("--min-structure-lead", type=float, default=1.0)
+    assist.add_argument("--max-structure-wait", type=float, default=48.0)
+    assist.add_argument("--port", type=int, default=PORT)
+    assist.set_defaults(func=command_assist)
+
+    effect = sub.add_parser("effect", help="Apply a creative transition effect to one live role")
+    effect.add_argument("--role", choices=["direct", "routed"], required=True)
+    effect.add_argument("--effect", choices=["loop-roll", "power-off", "transform"], required=True)
+    effect.add_argument("--seconds", type=float, default=2.0)
+    effect.add_argument("--loop-seconds", type=float, default=0.5)
+    effect.add_argument("--gate-ms", type=int, default=125)
+    effect.add_argument("--port", type=int, default=PORT)
+    effect.set_defaults(func=command_effect)
+
+    preset = sub.add_parser("preset", help="Run a creative transition preset")
+    preset.add_argument("--name", choices=["loop-roll-swap", "power-off-swap", "transform-swap", "bass-swap"], required=True)
+    preset.add_argument("--from-role", choices=["direct", "routed"], required=True)
+    preset.add_argument("--to-role", choices=["direct", "routed"], required=True)
+    preset.add_argument("--effect-seconds", type=float, default=1.25)
+    preset.add_argument("--lead-in", type=float, default=0.2)
+    preset.add_argument("--fade-seconds", type=float, default=1.8)
+    preset.add_argument("--steps", type=int, default=8)
+    preset.add_argument("--loop-seconds", type=float, default=0.5)
+    preset.add_argument("--gate-ms", type=int, default=125)
+    preset.add_argument("--port", type=int, default=PORT)
+    preset.set_defaults(func=command_preset)
+
+    watch = sub.add_parser("watch", help="Log direct/routed tab state over time")
+    watch.add_argument("--seconds", type=float, default=10.0)
+    watch.add_argument("--interval", type=float, default=1.0)
+    watch.add_argument("--port", type=int, default=PORT)
+    watch.set_defaults(func=command_watch)
+
+    return parser
+```
+
+## scripts/dj_tools.py:3502-3505 :: main
+```python
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+```
+
+## scripts/djm_router.py
+```python
+#!/usr/bin/env python3
+"""Route virtual/CoreAudio devices into specific DJM-900nexus channel pairs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import sounddevice as sd
+
+try:
+    from scipy.signal import lfilter
+except Exception:  # noqa: BLE001
+    lfilter = None
+
+
+TARGET_DEVICE = "DJM-900nexus"
+LOW_SPLIT_HZ = 180.0
+HIGH_SPLIT_HZ = 2400.0
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    index: int
+    name: str
+    input_channels: int
+    output_channels: int
+
+
+def iter_devices() -> list[DeviceInfo]:
+    devices = []
+    for index, raw in enumerate(sd.query_devices()):
+        devices.append(
+            DeviceInfo(
+                index=index,
+                name=str(raw["name"]),
+                input_channels=int(raw["max_input_channels"]),
+                output_channels=int(raw["max_output_channels"]),
+            )
+        )
+    return devices
+
+
+def find_device(name: str, *, wants_input: bool = False, wants_output: bool = False) -> DeviceInfo:
+    lowered = name.lower()
+    for device in iter_devices():
+        if lowered in device.name.lower():
+            if wants_input and device.input_channels <= 0:
+                continue
+            if wants_output and device.output_channels <= 0:
+                continue
+            return device
+    raise SystemExit(f"Device not found: {name!r}")
+
+
+def list_devices() -> None:
+    for device in iter_devices():
+        print(
+            f"{device.index:>2}  {device.name}  "
+            f"in={device.input_channels} out={device.output_channels}"
+        )
+
+
+def parse_pair(pair: str) -> tuple[int, int]:
+    cleaned = pair.replace("/", "").replace("-", "")
+    if cleaned not in {"12", "34", "56", "78"}:
+        raise SystemExit("pair must be one of: 1/2, 3/4, 5/6, 7/8")
+    first = int(cleaned[0]) - 1
+    second = int(cleaned[1]) - 1
+    return first, second
+
+
+class StereoFx:
+    def __init__(
+        self,
+        *,
+        samplerate: int,
+        gain: float,
+        delay_seconds: float,
+        low_gain: float,
+        mid_gain: float,
+        high_gain: float,
+    ) -> None:
+        self.gain = np.float32(gain)
+        self.low_gain = np.float32(low_gain)
+        self.mid_gain = np.float32(mid_gain)
+        self.high_gain = np.float32(high_gain)
+        self.low_alpha = np.float32(1.0 - math.exp((-2.0 * math.pi * LOW_SPLIT_HZ) / samplerate))
+        self.high_alpha = np.float32(1.0 - math.exp((-2.0 * math.pi * HIGH_SPLIT_HZ) / samplerate))
+        self.low_pole = np.float32(1.0 - self.low_alpha)
+        self.high_pole = np.float32(1.0 - self.high_alpha)
+        self.low_state = np.zeros(2, dtype=np.float32)
+        self.high_lp_state = np.zeros(2, dtype=np.float32)
+        self.low_zi = np.zeros((1, 2), dtype=np.float32)
+        self.high_lp_zi = np.zeros((1, 2), dtype=np.float32)
+
+        delay_frames = max(0, int(round(delay_seconds * samplerate)))
+        self.delay_frames = delay_frames
+        if delay_frames > 0:
+            self.delay_buffer = np.zeros((delay_frames, 2), dtype=np.float32)
+        else:
+            self.delay_buffer = None
+        self.delay_index = 0
+
+    def _is_flat_eq(self) -> bool:
+        return (
+            abs(float(self.low_gain) - 1.0) < 1e-4
+            and abs(float(self.mid_gain) - 1.0) < 1e-4
+            and abs(float(self.high_gain) - 1.0) < 1e-4
+        )
+
+    def _apply_delay(self, stereo: np.ndarray) -> np.ndarray:
+        if self.delay_buffer is None:
+            return stereo
+        frames = stereo.shape[0]
+        out = np.empty_like(stereo, dtype=np.float32)
+        idx = self.delay_index
+        remaining = frames
+        offset = 0
+        while remaining > 0:
+            chunk = min(remaining, self.delay_frames - idx)
+            out[offset : offset + chunk] = self.delay_buffer[idx : idx + chunk]
+            self.delay_buffer[idx : idx + chunk] = stereo[offset : offset + chunk]
+            idx = (idx + chunk) % self.delay_frames
+            offset += chunk
+            remaining -= chunk
+        self.delay_index = idx
+        return out
+
+    def update_params(
+        self,
+        *,
+        gain: float | None = None,
+        low_gain: float | None = None,
+        mid_gain: float | None = None,
+        high_gain: float | None = None,
+    ) -> None:
+        if gain is not None:
+            self.gain = np.float32(gain)
+        if low_gain is not None:
+            self.low_gain = np.float32(low_gain)
+        if mid_gain is not None:
+            self.mid_gain = np.float32(mid_gain)
+        if high_gain is not None:
+            self.high_gain = np.float32(high_gain)
+
+    def process(self, stereo: np.ndarray) -> np.ndarray:
+        if self._is_flat_eq():
+            gained = np.clip(stereo * self.gain, -1.0, 1.0).astype(np.float32, copy=False)
+            return self._apply_delay(gained)
+
+        if lfilter is not None:
+            x = np.asarray(stereo, dtype=np.float32) * self.gain
+            low, self.low_zi = lfilter(
+                [float(self.low_alpha)],
+                [1.0, -float(self.low_pole)],
+                x,
+                axis=0,
+                zi=self.low_zi,
+            )
+            high_lp, self.high_lp_zi = lfilter(
+                [float(self.high_alpha)],
+                [1.0, -float(self.high_pole)],
+                x,
+                axis=0,
+                zi=self.high_lp_zi,
+            )
+            low = np.asarray(low, dtype=np.float32)
+            high_lp = np.asarray(high_lp, dtype=np.float32)
+            self.low_state = low[-1].copy()
+            self.high_lp_state = high_lp[-1].copy()
+            high = x - high_lp
+            mid = x - low - high
+            shaped = low * self.low_gain + mid * self.mid_gain + high * self.high_gain
+            return self._apply_delay(np.clip(shaped, -1.0, 1.0).astype(np.float32, copy=False))
+
+        out = np.zeros_like(stereo, dtype=np.float32)
+        for i in range(stereo.shape[0]):
+            x = stereo[i] * self.gain
+            self.low_state += self.low_alpha * (x - self.low_state)
+            low = self.low_state.copy()
+            self.high_lp_state += self.high_alpha * (x - self.high_lp_state)
+            high = x - self.high_lp_state
+            mid = x - low - high
+            y = low * self.low_gain + mid * self.mid_gain + high * self.high_gain
+            y = np.clip(y, -1.0, 1.0)
+            if self.delay_buffer is not None:
+                delayed = self.delay_buffer[self.delay_index].copy()
+                self.delay_buffer[self.delay_index] = y
+                self.delay_index = (self.delay_index + 1) % self.delay_frames
+                out[i] = delayed
+            else:
+                out[i] = y
+        return out
+
+
+def route_input_to_djm(
+    input_name: str,
+    pair: str,
+    samplerate: int,
+    blocksize: int,
+    latency: str,
+    gain: float,
+    delay_seconds: float,
+    low_gain: float,
+    mid_gain: float,
+    high_gain: float,
+    control_file: str | None,
+) -> None:
+    input_device = find_device(input_name, wants_input=True)
+    output_device = find_device(TARGET_DEVICE, wants_output=True)
+    ch_a, ch_b = parse_pair(pair)
+
+    if output_device.output_channels < max(ch_a, ch_b) + 1:
+        raise SystemExit(f"{output_device.name} doesn't expose channels for pair {pair}")
+
+    print(
+        f"Routing {input_device.name} -> {output_device.name} channels {pair}. "
+        f"gain={gain:.2f} delay={delay_seconds:.2f}s blocksize={blocksize} latency={latency} "
+        f"low={low_gain:.2f} mid={mid_gain:.2f} high={high_gain:.2f}. "
+        "Press Ctrl+C to stop."
+    )
+
+    # Allow this relay to survive shell exit when started under nohup.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    fx = StereoFx(
+        samplerate=samplerate,
+        gain=gain,
+        delay_seconds=delay_seconds,
+        low_gain=low_gain,
+        mid_gain=mid_gain,
+        high_gain=high_gain,
+    )
+    control_path = Path(control_file) if control_file else None
+    control_mtime: float | None = None
+    last_poll = 0.0
+
+    def maybe_reload_control() -> None:
+        nonlocal control_mtime, last_poll
+        if control_path is None:
+            return
+        now = time.monotonic()
+        if now - last_poll < 0.5:
+            return
+        last_poll = now
+        try:
+            stat = control_path.stat()
+        except FileNotFoundError:
+            return
+        if control_mtime is not None and stat.st_mtime <= control_mtime:
+            return
+        control_mtime = stat.st_mtime
+        try:
+            payload = json.loads(control_path.read_text())
+        except Exception as exc:  # noqa: BLE001
+            print(f"warning: failed to parse control file {control_path}: {exc}", file=sys.stderr)
+            return
+        fx.update_params(
+            gain=payload.get("gain"),
+            low_gain=payload.get("low_gain"),
+            mid_gain=payload.get("mid_gain"),
+            high_gain=payload.get("high_gain"),
+        )
+
+    def callback(indata, outdata, frames, time_info, status):  # noqa: ANN001
+        if status:
+            print(status, file=sys.stderr)
+        maybe_reload_control()
+        outdata.fill(0)
+        processed = fx.process(np.asarray(indata, dtype=np.float32))
+        outdata[:, ch_a] = processed[:, 0]
+        outdata[:, ch_b] = processed[:, 1]
+
+    with sd.Stream(
+        device=(input_device.index, output_device.index),
+        samplerate=samplerate,
+        blocksize=blocksize,
+        latency=latency,
+        dtype="float32",
+        channels=(2, output_device.output_channels),
+        callback=callback,
+    ):
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+
+
+def play_test_tone(pair: str, seconds: float, samplerate: int, hz: float) -> None:
+    output_device = find_device(TARGET_DEVICE, wants_output=True)
+    ch_a, ch_b = parse_pair(pair)
+    frames = int(seconds * samplerate)
+
+    t = np.arange(frames, dtype=np.float32) / np.float32(samplerate)
+    wave = (0.18 * np.sin(np.float32(2.0 * math.pi) * np.float32(hz) * t)).astype(np.float32)
+    out = np.zeros((frames, output_device.output_channels), dtype=np.float32)
+    out[:, ch_a] = wave
+    out[:, ch_b] = wave
+
+    print(f"Playing {hz:.1f} Hz tone on {output_device.name} channels {pair} for {seconds:.1f}s")
+    sd.play(out, samplerate=samplerate, device=output_device.index, blocking=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser("list-devices", help="List CoreAudio devices visible to PortAudio")
+
+    route_parser = subparsers.add_parser(
+        "route", help="Route a stereo input device into a stereo pair on the DJM"
+    )
+    route_parser.add_argument("--input", required=True, help="Input device substring, e.g. 'BlackHole 2ch'")
+    route_parser.add_argument("--pair", default="3/4", help="DJM output pair: 1/2, 3/4, 5/6, or 7/8")
+    route_parser.add_argument("--samplerate", type=int, default=48000)
+    route_parser.add_argument("--blocksize", type=int, default=1024)
+    route_parser.add_argument("--latency", choices=["low", "high"], default="high")
+    route_parser.add_argument("--gain", type=float, default=1.0, help="Digital gain for the routed stereo input")
+    route_parser.add_argument("--delay-seconds", type=float, default=0.0, help="Optional fixed delay on the routed stereo input")
+    route_parser.add_argument("--low-gain", type=float, default=1.0, help="Low-band gain for the routed stereo input")
+    route_parser.add_argument("--mid-gain", type=float, default=1.0, help="Mid-band gain for the routed stereo input")
+    route_parser.add_argument("--high-gain", type=float, default=1.0, help="High-band gain for the routed stereo input")
+    route_parser.add_argument("--control-file", help="Optional JSON control file for live gain/EQ updates")
+
+    tone_parser = subparsers.add_parser("test-tone", help="Play a tone directly to a DJM stereo pair")
+    tone_parser.add_argument("--pair", default="3/4", help="DJM output pair: 1/2, 3/4, 5/6, or 7/8")
+    tone_parser.add_argument("--seconds", type=float, default=4.0)
+    tone_parser.add_argument("--samplerate", type=int, default=48000)
+    tone_parser.add_argument("--hz", type=float, default=523.25)
+
+    args = parser.parse_args()
+
+    if args.command == "list-devices":
+        list_devices()
+        return
+
+    if args.command == "route":
+        route_input_to_djm(
+            input_name=args.input,
+            pair=args.pair,
+            samplerate=args.samplerate,
+            blocksize=args.blocksize,
+            latency=args.latency,
+            gain=args.gain,
+            delay_seconds=args.delay_seconds,
+            low_gain=args.low_gain,
+            mid_gain=args.mid_gain,
+            high_gain=args.high_gain,
+            control_file=args.control_file,
+        )
+        return
+
+    if args.command == "test-tone":
+        play_test_tone(
+            pair=args.pair,
+            seconds=args.seconds,
+            samplerate=args.samplerate,
+            hz=args.hz,
+        )
+        return
+
+    raise SystemExit(f"Unknown command: {args.command}")
+
+
+if __name__ == "__main__":
+    main()
+
+```
+
+## scripts/chrome_audio_split.py
+```python
+#!/usr/bin/env python3
+"""Control a dedicated Chrome instance and route tabs to audio output devices."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+import urllib.parse
+import urllib.request
+from math import cos, pi, sin
+from dataclasses import dataclass
+
+from websocket import create_connection
+
+
+DEFAULT_WATCH_URLS = [
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/watch?v=djV11Xbc914",
+]
+
+
+@dataclass
+class Target:
+    id: str
+    title: str
+    url: str
+    type: str
+    websocket_debugger_url: str
+
+
+class ChromeCDP:
+    def __init__(self, port: int) -> None:
+        self.base = f"http://127.0.0.1:{port}"
+
+    def _get_json(self, path: str) -> object:
+        with urllib.request.urlopen(self.base + path) as response:
+            return json.load(response)
+
+    def _put_json(self, path: str) -> object:
+        request = urllib.request.Request(self.base + path, method="PUT")
+        with urllib.request.urlopen(request) as response:
+            return json.load(response)
+
+    def list_targets(self) -> list[Target]:
+        raw_targets = self._get_json("/json/list")
+        return [
+            Target(
+                id=raw["id"],
+                title=raw.get("title", ""),
+                url=raw.get("url", ""),
+                type=raw.get("type", ""),
+                websocket_debugger_url=raw.get("webSocketDebuggerUrl", ""),
+            )
+            for raw in raw_targets
+        ]
+
+    def list_pages(self) -> list[Target]:
+        return [target for target in self.list_targets() if target.type == "page"]
+
+    def close_target(self, target_id: str) -> None:
+        urllib.request.urlopen(self.base + "/json/close/" + target_id)
+
+    def new_tab(self, url: str) -> Target:
+        raw = self._put_json("/json/new?" + urllib.parse.quote(url, safe=""))
+        return Target(
+            id=raw["id"],
+            title=raw.get("title", ""),
+            url=raw.get("url", ""),
+            type=raw.get("type", ""),
+            websocket_debugger_url=raw.get("webSocketDebuggerUrl", ""),
+        )
+
+    def eval(self, target: Target, expression: str) -> object:
+        ws = create_connection(target.websocket_debugger_url)
+        request_id = 1
+        ws.send(
+            json.dumps(
+                {
+                    "id": request_id,
+                    "method": "Runtime.evaluate",
+                    "params": {
+                        "expression": expression,
+                        "awaitPromise": True,
+                        "returnByValue": True,
+                    },
+                }
+            )
+        )
+
+        while True:
+            message = json.loads(ws.recv())
+            if message.get("id") != request_id:
+                continue
+            ws.close()
+            if "error" in message:
+                raise RuntimeError(message["error"])
+            result = message.get("result", {})
+            if result.get("exceptionDetails"):
+                raise RuntimeError(result["exceptionDetails"])
+            return result.get("result", {}).get("value")
+
+
+def outputs_script() -> str:
+    return r"""
+(async () => {
+  const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+  stream.getTracks().forEach(track => track.stop());
+  return (await navigator.mediaDevices.enumerateDevices())
+    .filter(device => device.kind === 'audiooutput')
+    .map(device => ({ label: device.label, deviceId: device.deviceId }));
+})()
+""".strip()
+
+
+def persistent_audio_control_script(*, sink_label: str | None = None, rate: float | None = None, volume: float | None = None, muted: bool | None = None) -> str:
+    sink_expr = "null" if sink_label is None else json.dumps(sink_label)
+    rate_expr = "null" if rate is None else json.dumps(rate)
+    volume_expr = "null" if volume is None else json.dumps(volume)
+    muted_expr = "null" if muted is None else ("true" if muted else "false")
+    return f"""
+(async () => {{
+  const updates = {{
+    sinkLabel: {sink_expr},
+    rate: {rate_expr},
+    volume: {volume_expr},
+    muted: {muted_expr},
+  }};
+  const state = window.__codexAudioControlState || {{
+    sinkLabel: null,
+    sinkId: null,
+    rate: null,
+    volume: null,
+    muted: null,
+    observerInstalled: false,
+  }};
+  Object.assign(state, Object.fromEntries(Object.entries(updates).filter(([, v]) => v !== null)));
+
+  const shouldRefreshSink = updates.sinkLabel !== null || !state.sinkId;
+  if (state.sinkLabel && shouldRefreshSink) {{
+    const stream = await navigator.mediaDevices.getUserMedia({{audio:true}});
+    stream.getTracks().forEach(track => track.stop());
+    const outputs = (await navigator.mediaDevices.enumerateDevices())
+      .filter(device => device.kind === 'audiooutput')
+      .map(device => ({{ label: device.label, deviceId: device.deviceId }}));
+    const output =
+      outputs.find(device => device.deviceId !== 'default' && device.label === state.sinkLabel) ||
+      outputs.find(device => device.deviceId !== 'default' && device.label.includes(state.sinkLabel)) ||
+      outputs.find(device => device.label === state.sinkLabel || device.label.includes(state.sinkLabel));
+    if (!output) {{
+      return {{ ok: false, error: 'device-not-found', desiredLabel: state.sinkLabel, outputs }};
+    }}
+    state.sinkId = output.deviceId;
+    state.outputs = outputs;
+  }}
+
+  async function apply(element) {{
+    if (!element) return;
+    if (state.sinkId && typeof element.setSinkId === 'function' && element.sinkId !== state.sinkId) {{
+      try {{
+        await element.setSinkId(state.sinkId);
+      }} catch (error) {{
+        console.warn('setSinkId failed', error);
+      }}
+    }}
+    if (state.rate !== null) {{
+      element.preservesPitch = true;
+      element.playbackRate = state.rate;
+    }}
+    if (state.volume !== null) {{
+      element.volume = Math.max(0, Math.min(1, state.volume));
+    }}
+    if (state.muted !== null) {{
+      element.muted = state.muted;
+    }}
+  }}
+
+  async function applyAll() {{
+    const elements = [...document.querySelectorAll('audio,video')];
+    await Promise.all(elements.map(apply));
+    return elements;
+  }}
+
+  window.__codexAudioControlState = state;
+  window.__codexApplyAll = applyAll;
+
+  if (!state.observerInstalled) {{
+    const observer = new MutationObserver(records => {{
+      for (const record of records) {{
+        for (const node of record.addedNodes) {{
+          if (node.nodeType !== Node.ELEMENT_NODE) continue;
+          if (node.matches?.('audio,video')) apply(node);
+          node.querySelectorAll?.('audio,video').forEach(apply);
+        }}
+      }}
+      window.__codexApplyAll?.().catch(error => console.warn('applyAll failed', error));
+    }});
+    observer.observe(document.documentElement, {{ childList: true, subtree: true }});
+    window.__codexSinkObserver = observer;
+    window.__codexSinkInterval = setInterval(() => {{
+      window.__codexApplyAll?.().catch(error => console.warn('applyAll failed', error));
+    }}, 1000);
+    state.observerInstalled = true;
+  }}
+
+  const elements = await applyAll();
+  return {{
+    ok: true,
+    desiredLabel: state.sinkLabel,
+    sinkId: state.sinkId,
+    mediaCount: elements.length,
+    sinkIds: elements.map(element => element.sinkId),
+    playbackRate: elements.map(element => element.playbackRate),
+    volume: elements.map(element => element.volume),
+    muted: elements.map(element => element.muted),
+    outputs: state.outputs || [],
+  }};
+}})()
+""".strip()
+
+
+def set_sink_script(label: str, play: bool) -> str:
+    play_click = (
+        "document.querySelector('ytmusic-player-bar tp-yt-paper-icon-button.play-pause-button')?.click();"
+        if play
+        else ""
+    )
+    return (
+        persistent_audio_control_script(sink_label=label)
+        .replace(
+            "return {",
+            f"{play_click}\n  window.__codexDesiredSink = {{ label: window.__codexAudioControlState.sinkLabel, sinkId: window.__codexAudioControlState.sinkId }};\n  return {{",
+            1,
+        )
+    )
+
+
+def page_status_script() -> str:
+    return r"""
+(() => {
+  const elements = [...document.querySelectorAll('audio,video')];
+  const state = window.__codexAudioControlState || null;
+  const desired =
+    state && (state.sinkLabel || state.sinkId)
+      ? { label: state.sinkLabel || null, sinkId: state.sinkId || null }
+      : (window.__codexDesiredSink ?? null);
+  const playerBarTitle = document.querySelector('ytmusic-player-bar .title')?.textContent?.trim() || null;
+  const playerBarByline = [...document.querySelectorAll('ytmusic-player-bar .byline a, ytmusic-player-bar .byline yt-formatted-string')]
+    .map(node => node.textContent?.trim())
+    .filter(Boolean)
+    .join(' • ') || null;
+  const repeatHost = document.querySelector('ytmusic-player-bar yt-icon-button.repeat, ytmusic-player-bar #expand-repeat');
+  const shuffleHost = document.querySelector('ytmusic-player-bar yt-icon-button.shuffle, ytmusic-player-bar #expand-shuffle');
+  const repeatLabel =
+    repeatHost?.getAttribute('title') ||
+    repeatHost?.getAttribute('label') ||
+    repeatHost?.querySelector('button')?.getAttribute('aria-label') ||
+    null;
+  const shuffleLabel =
+    shuffleHost?.getAttribute('title') ||
+    shuffleHost?.getAttribute('label') ||
+    shuffleHost?.querySelector('button')?.getAttribute('aria-label') ||
+    null;
+  return {
+    title: document.title,
+    url: location.href,
+    playerBarTitle,
+    playerBarByline,
+    mediaCount: elements.length,
+    sinkIds: elements.map(element => element.sinkId),
+    currentTime: elements.map(element => element.currentTime),
+    duration: elements.map(element => element.duration),
+    paused: elements.map(element => element.paused),
+    playbackRate: elements.map(element => element.playbackRate),
+    volume: elements.map(element => element.volume),
+    muted: elements.map(element => element.muted),
+    repeatLabel,
+    shuffleLabel,
+    desired,
+  };
+})()
+""".strip()
+
+
+def queue_lock_script(*, repeat_off: bool = True, shuffle_off: bool = True) -> str:
+    repeat_expr = "true" if repeat_off else "false"
+    shuffle_expr = "true" if shuffle_off else "false"
+    return f"""
+(async () => {{
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  function describe(host) {{
+    if (!host) return null;
+    return (
+      host.getAttribute('title') ||
+      host.getAttribute('label') ||
+      host.querySelector('button')?.getAttribute('aria-label') ||
+      null
+    );
+  }}
+  async function forceState(selector, predicate) {{
+    const host = document.querySelector(selector);
+    if (!host) return {{ ok: false, error: 'not-found', selector }};
+    const button = host.querySelector('button') || host;
+    let label = describe(host);
+    for (let attempt = 0; attempt < 4; attempt++) {{
+      if (predicate(label)) {{
+        return {{ ok: true, label, attempts: attempt }};
+      }}
+      button.click();
+      await sleep(120);
+      label = describe(host);
+    }}
+    return {{ ok: predicate(label), label, attempts: 4 }};
+  }}
+
+  const result = {{}};
+  if ({repeat_expr}) {{
+    result.repeat = await forceState(
+      'ytmusic-player-bar yt-icon-button.repeat, ytmusic-player-bar #expand-repeat',
+      label => !!label && /repeat off/i.test(label),
+    );
+  }}
+  if ({shuffle_expr}) {{
+    result.shuffle = await forceState(
+      'ytmusic-player-bar yt-icon-button.shuffle, ytmusic-player-bar #expand-shuffle',
+      label => !!label && /shuffle$/i.test(label),
+    );
+  }}
+  return result;
+}})()
+""".strip()
+
+
+def set_rate_script(rate: float) -> str:
+    return persistent_audio_control_script(rate=rate)
+
+
+def set_volume_script(volume: float, muted: bool | None = None) -> str:
+    return persistent_audio_control_script(volume=volume, muted=muted)
+
+
+def analyze_media_script(seconds: float, interval_ms: int = 50) -> str:
+    return f"""
+(async () => {{
+  const seconds = {json.dumps(seconds)};
+  const intervalMs = {json.dumps(interval_ms)};
+  const element = document.querySelector('audio,video');
+  if (!element) return {{ ok: false, error: 'no-media-element' }};
+  const stream = element.captureStream ? element.captureStream() : (element.mozCaptureStream ? element.mozCaptureStream() : null);
+  if (!stream) return {{ ok: false, error: 'capture-stream-unavailable' }};
+
+  const ctx = new AudioContext();
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  analyser.smoothingTimeConstant = 0.1;
+  source.connect(analyser);
+
+  const timeData = new Float32Array(analyser.fftSize);
+  const freqData = new Uint8Array(analyser.frequencyBinCount);
+  const rms = [];
+  const centroids = [];
+  const flux = [];
+  let prevFreq = null;
+  const bins = analyser.frequencyBinCount;
+  const binHz = (ctx.sampleRate / 2) / bins;
+
+  const start = performance.now();
+  while ((performance.now() - start) / 1000 < seconds) {{
+    analyser.getFloatTimeDomainData(timeData);
+    analyser.getByteFrequencyData(freqData);
+    let sumSq = 0;
+    for (let i = 0; i < timeData.length; i++) sumSq += timeData[i] * timeData[i];
+    rms.push(Math.sqrt(sumSq / timeData.length));
+
+    let weighted = 0;
+    let total = 0;
+    for (let i = 0; i < freqData.length; i++) {{
+      weighted += freqData[i] * i * binHz;
+      total += freqData[i];
+    }}
+    centroids.push(total > 0 ? weighted / total : 0);
+
+    if (prevFreq) {{
+      let diff = 0;
+      for (let i = 0; i < freqData.length; i++) {{
+        const delta = freqData[i] - prevFreq[i];
+        if (delta > 0) diff += delta;
+      }}
+      flux.push(diff);
+    }}
+    prevFreq = Array.from(freqData);
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }}
+
+  function percentile(values, p) {{
+    if (!values.length) return 0;
+    const sorted = [...values].sort((a, b) => a - b);
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
+    return sorted[idx];
+  }}
+
+  function estimateBpm(values) {{
+    if (values.length < 16) return null;
+    const mean = values.reduce((a, b) => a + b, 0) / values.length;
+    const centered = values.map(v => Math.max(0, v - mean));
+    const sampleRate = 1000 / intervalMs;
+    const minBpm = 80;
+    const maxBpm = 170;
+    const minLag = Math.floor(sampleRate * 60 / maxBpm);
+    const maxLag = Math.ceil(sampleRate * 60 / minBpm);
+    let bestLag = null;
+    let bestScore = -Infinity;
+    let secondScore = -Infinity;
+    for (let lag = minLag; lag <= maxLag; lag++) {{
+      let score = 0;
+      for (let i = lag; i < centered.length; i++) score += centered[i] * centered[i - lag];
+      if (score > bestScore) {{
+        secondScore = bestScore;
+        bestScore = score;
+        bestLag = lag;
+      }} else if (score > secondScore) {{
+        secondScore = score;
+      }}
+    }}
+    if (!bestLag || bestScore <= 0) return null;
+    return {{
+      bpm: (60 * sampleRate) / bestLag,
+      confidence: secondScore > 0 ? bestScore / secondScore : bestScore,
+    }};
+  }}
+
+  const bpm = estimateBpm(flux.length ? flux : rms);
+  const result = {{
+    ok: true,
+    title: document.title,
+    currentTime: element.currentTime,
+    seconds,
+    avgRms: rms.length ? rms.reduce((a, b) => a + b, 0) / rms.length : 0,
+    rmsP95: percentile(rms, 0.95),
+    avgCentroidHz: centroids.length ? centroids.reduce((a, b) => a + b, 0) / centroids.length : 0,
+    fluxMean: flux.length ? flux.reduce((a, b) => a + b, 0) / flux.length : 0,
+    bpm,
+  }};
+  source.disconnect();
+  analyser.disconnect();
+  stream.getTracks().forEach(track => track.stop());
+  await ctx.close();
+  return result;
+}})()
+""".strip()
+
+
+def playlist_tracks_script() -> str:
+    return r"""
+(() => {
+  const anchors = [...document.querySelectorAll('ytmusic-responsive-list-item-renderer a[href*="watch?v="]')];
+  const seen = new Set();
+  const tracks = [];
+  for (const anchor of anchors) {
+    const href = anchor.href || '';
+    if (!href || seen.has(href)) continue;
+    seen.add(href);
+    const row = anchor.closest('ytmusic-responsive-list-item-renderer');
+    const title = anchor.textContent?.trim() || '';
+    const byline = row?.querySelectorAll?.('.secondary-flex-columns yt-formatted-string, .secondary-flex-columns a, .byline a, .byline yt-formatted-string') || [];
+    const subtitle = [...byline].map(node => node.textContent?.trim()).filter(Boolean).join(' • ');
+    tracks.push({ index: tracks.length, title, subtitle, url: href });
+  }
+  return { ok: true, count: tracks.length, tracks };
+})()
+""".strip()
+
+
+def choose_track_script(*, title_substring: str | None = None, index: int | None = None) -> str:
+    title_expr = "null" if title_substring is None else json.dumps(title_substring.lower())
+    index_expr = "null" if index is None else str(index)
+    return f"""
+(() => {{
+  const desiredTitle = {title_expr};
+  const desiredIndex = {index_expr};
+  const anchors = [...document.querySelectorAll('ytmusic-responsive-list-item-renderer a[href*="watch?v="]')];
+  const seen = new Set();
+  const tracks = [];
+  for (const anchor of anchors) {{
+    const href = anchor.href || '';
+    if (!href || seen.has(href)) continue;
+    seen.add(href);
+    const row = anchor.closest('ytmusic-responsive-list-item-renderer');
+    const title = anchor.textContent?.trim() || '';
+    const byline = row?.querySelectorAll?.('.secondary-flex-columns yt-formatted-string, .secondary-flex-columns a, .byline a, .byline yt-formatted-string') || [];
+    const subtitle = [...byline].map(node => node.textContent?.trim()).filter(Boolean).join(' • ');
+    tracks.push({{ index: tracks.length, title, subtitle, url: href, anchor }});
+  }}
+  let selected = null;
+  if (desiredIndex !== null) {{
+    selected = tracks.find(track => track.index === desiredIndex) || null;
+  }} else if (desiredTitle !== null) {{
+    selected = tracks.find(track => track.title.toLowerCase().includes(desiredTitle)) || null;
+  }}
+  if (!selected) {{
+    return {{
+      ok: false,
+      error: 'track-not-found',
+      available: tracks.map(track => ({{
+        index: track.index,
+        title: track.title,
+        subtitle: track.subtitle,
+        url: track.url,
+      }})),
+    }};
+  }}
+  selected.anchor.click();
+  return {{
+    ok: true,
+    selected: {{
+      index: selected.index,
+      title: selected.title,
+      subtitle: selected.subtitle,
+      url: selected.url,
+    }},
+  }};
+}})()
+""".strip()
+
+
+def transport_script(*, action: str, seconds: float | None = None) -> str:
+    seconds_expr = "null" if seconds is None else json.dumps(seconds)
+    return f"""
+(async () => {{
+  const element = document.querySelector('audio,video');
+  if (!element) return {{ ok: false, error: 'no-media-element' }};
+  const action = {json.dumps(action)};
+  const seconds = {seconds_expr};
+  const nextButton = document.querySelector('ytmusic-player-bar tp-yt-paper-icon-button.next-button');
+  const prevButton = document.querySelector('ytmusic-player-bar tp-yt-paper-icon-button.previous-button');
+  if (action === 'play') await element.play();
+  else if (action === 'pause') element.pause();
+  else if (action === 'next' && nextButton) nextButton.click();
+  else if (action === 'prev' && prevButton) prevButton.click();
+  else if (action === 'seek-abs' && seconds !== null) {{
+    const target = Math.max(0, Math.min(Number.isFinite(element.duration) ? element.duration : seconds, seconds));
+    element.currentTime = target;
+  }} else if (action === 'seek-rel' && seconds !== null) {{
+    const target = element.currentTime + seconds;
+    const clamped = Math.max(0, Math.min(Number.isFinite(element.duration) ? element.duration : target, target));
+    element.currentTime = clamped;
+  }} else {{
+    return {{ ok: false, error: 'unsupported-action', action }};
+  }}
+  return {{
+    ok: true,
+    action,
+    title: document.title,
+    currentTime: element.currentTime,
+    duration: element.duration,
+    paused: element.paused,
+  }};
+}})()
+""".strip()
+
+
+def select_music_pages(cdp: ChromeCDP) -> list[Target]:
+    return [
+        page
+        for page in cdp.list_pages()
+        if page.url.startswith("https://music.youtube.com/")
+        or page.url.startswith("https://www.youtube.com/watch")
+    ]
+
+
+def find_page(cdp: ChromeCDP, *, title_substring: str | None, index: int | None) -> Target:
+    pages = select_music_pages(cdp)
+    if title_substring is not None:
+        lowered = title_substring.lower()
+        for page in pages:
+            if lowered in page.title.lower():
+                return page
+        raise SystemExit(f"No music tab matched title substring: {title_substring!r}")
+    if index is not None:
+        if index < 0 or index >= len(pages):
+            raise SystemExit(f"Music tab index out of range: {index}")
+        return pages[index]
+    raise SystemExit("Either --title or --index is required")
+
+
+def find_page_by_sink_label(cdp: ChromeCDP, sink_label: str) -> Target:
+    lowered = sink_label.lower()
+    for page in select_music_pages(cdp):
+        status = cdp.eval(page, page_status_script())
+        desired = status.get("desired") if isinstance(status, dict) else None
+        if isinstance(desired, dict):
+            label = str(desired.get("label", ""))
+            if lowered in label.lower():
+                return page
+    raise SystemExit(f"No music tab matched sink label: {sink_label!r}")
+
+
+def command_setup_ytm(args: argparse.Namespace) -> None:
+    cdp = ChromeCDP(args.port)
+
+    for page in cdp.list_pages():
+        if page.url.startswith("chrome://intro"):
+            cdp.close_target(page.id)
+
+    urls = args.urls or DEFAULT_WATCH_URLS
+    for url in urls:
+        cdp.new_tab(url)
+
+    time.sleep(args.wait_seconds)
+    pages = select_music_pages(cdp)
+    selected_pages = pages[-len(args.devices) :]
+
+    if len(selected_pages) < len(args.devices):
+        raise SystemExit(f"Expected {len(args.devices)} music.youtube.com tabs, found {len(selected_pages)}")
+
+    result: dict[str, object] = {"tabs": []}
+    for page, device in zip(selected_pages, args.devices, strict=True):
+        tab_info = {
+            "title": page.title,
+            "url": page.url,
+            "outputs": cdp.eval(page, outputs_script()),
+            "route": cdp.eval(page, set_sink_script(device, play=args.play)),
+            "status": cdp.eval(page, page_status_script()),
+        }
+        result["tabs"].append(tab_info)
+
+    print(json.dumps(result, indent=2))
+
+
+def command_status(args: argparse.Namespace) -> None:
+    cdp = ChromeCDP(args.port)
+    pages = select_music_pages(cdp)
+    result = []
+    for page in pages:
+        result.append(cdp.eval(page, page_status_script()))
+    print(json.dumps(result, indent=2))
+
+
+def command_route_tab(args: argparse.Namespace) -> None:
+    cdp = ChromeCDP(args.port)
+    page = find_page(cdp, title_substring=args.title, index=args.index)
+    result = {
+        "title": page.title,
+        "url": page.url,
+        "route": cdp.eval(page, set_sink_script(args.device, play=args.play)),
+        "status": cdp.eval(page, page_status_script()),
+    }
+    print(json.dumps(result, indent=2))
+
+
+def command_set_rate(args: argparse.Namespace) -> None:
+    cdp = ChromeCDP(args.port)
+    page = find_page(cdp, title_substring=args.title, index=args.index)
+    result = {
+        "title": page.title,
+        "url": page.url,
+        "rate": cdp.eval(page, set_rate_script(args.rate)),
+        "status": cdp.eval(page, page_status_script()),
+    }
+    print(json.dumps(result, indent=2))
+
+
+def command_set_volume(args: argparse.Namespace) -> None:
+    cdp = ChromeCDP(args.port)
+    page = find_page(cdp, title_substring=args.title, index=args.index)
+    muted = None
+    if args.mute:
+        muted = True
+    elif args.unmute:
+        muted = False
+    result = {
+        "title": page.title,
+        "url": page.url,
+        "volume": cdp.eval(page, set_volume_script(args.volume, muted=muted)),
+        "status": cdp.eval(page, page_status_script()),
+    }
+    print(json.dumps(result, indent=2))
+
+
+def command_analyze_tab(args: argparse.Namespace) -> None:
+    cdp = ChromeCDP(args.port)
+    page = find_page(cdp, title_substring=args.title, index=args.index)
+    result = {
+        "title": page.title,
+        "url": page.url,
+        "analysis": cdp.eval(page, analyze_media_script(args.seconds, interval_ms=args.interval_ms)),
+        "status": cdp.eval(page, page_status_script()),
+    }
+    print(json.dumps(result, indent=2))
+
+
+def command_crossfade(args: argparse.Namespace) -> None:
+    cdp = ChromeCDP(args.port)
+    page_from = find_page(cdp, title_substring=args.from_title, index=args.from_index)
+    page_to = find_page(cdp, title_substring=args.to_title, index=args.to_index)
+
+    steps = max(1, int(args.steps))
+    duration = max(0.1, float(args.seconds))
+    for step in range(steps + 1):
+        progress = step / steps
+        if args.shape == "equal-power":
+            out_vol = cos(progress * (pi / 2.0))
+            in_vol = sin(progress * (pi / 2.0))
+        else:
+            out_vol = 1.0 - progress
+            in_vol = progress
+        cdp.eval(page_from, set_volume_script(out_vol, muted=False))
+        cdp.eval(page_to, set_volume_script(in_vol, muted=False))
+        if step < steps:
+            time.sleep(duration / steps)
+
+    result = {
+        "from": {
+            "title": page_from.title,
+            "status": cdp.eval(page_from, page_status_script()),
+        },
+        "to": {
+            "title": page_to.title,
+            "status": cdp.eval(page_to, page_status_script()),
+        },
+    }
+    print(json.dumps(result, indent=2))
+
+
+def staged_mix_levels(progress: float) -> tuple[float, float]:
+    progress = max(0.0, min(1.0, progress))
+    if progress < 0.25:
+        local = progress / 0.25
+        out_vol = 1.0
+        in_vol = 0.0 + 0.28 * local
+    elif progress < 0.65:
+        local = (progress - 0.25) / 0.40
+        out_vol = 1.0 - 0.38 * local
+        in_vol = 0.28 + 0.47 * local
+    else:
+        local = (progress - 0.65) / 0.35
+        out_vol = 0.62 * (1.0 - local)
+        in_vol = 0.75 + 0.25 * local
+    return max(0.0, min(1.0, out_vol)), max(0.0, min(1.0, in_vol))
+
+
+def command_staged_mix(args: argparse.Namespace) -> None:
+    cdp = ChromeCDP(args.port)
+    page_from = find_page(cdp, title_substring=args.from_title, index=args.from_index)
+    page_to = find_page(cdp, title_substring=args.to_title, index=args.to_index)
+
+    steps = max(1, int(args.steps))
+    duration = max(0.1, float(args.seconds))
+    for step in range(steps + 1):
+        progress = step / steps
+        out_vol, in_vol = staged_mix_levels(progress)
+        cdp.eval(page_from, set_volume_script(out_vol, muted=False))
+        cdp.eval(page_to, set_volume_script(in_vol, muted=False))
+        if step < steps:
+            time.sleep(duration / steps)
+
+    result = {
+        "from": {
+            "title": page_from.title,
+            "status": cdp.eval(page_from, page_status_script()),
+        },
+        "to": {
+            "title": page_to.title,
+            "status": cdp.eval(page_to, page_status_script()),
+        },
+    }
+    print(json.dumps(result, indent=2))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    setup = subparsers.add_parser("setup-ytm", help="Open music.youtube.com tabs and route each to a device")
+    setup.add_argument("--port", type=int, default=9333)
+    setup.add_argument("--wait-seconds", type=float, default=5.0)
+    setup.add_argument("--play", action="store_true")
+    setup.add_argument(
+        "--device",
+        dest="devices",
+        action="append",
+        required=True,
+        help="Audio output label substring to assign to the next YTM tab",
+    )
+    setup.add_argument(
+        "--url",
+        dest="urls",
+        action="append",
+        help="Optional YTM watch URL. Defaults to two known public tracks.",
+    )
+    setup.set_defaults(func=command_setup_ytm)
+
+    status = subparsers.add_parser("status", help="Show sink status for open music.youtube.com tabs")
+    status.add_argument("--port", type=int, default=9333)
+    status.set_defaults(func=command_status)
+
+    route = subparsers.add_parser("route-tab", help="Route one existing music tab to a device")
+    route.add_argument("--port", type=int, default=9333)
+    route.add_argument("--title", help="Case-insensitive title substring matcher")
+    route.add_argument("--index", type=int, help="Zero-based music tab index from `status`")
+    route.add_argument("--device", required=True, help="Audio output label substring to assign")
+    route.add_argument("--play", action="store_true")
+    route.set_defaults(func=command_route_tab)
+
+    rate = subparsers.add_parser("set-rate", help="Set playback rate on one existing music tab")
+    rate.add_argument("--port", type=int, default=9333)
+    rate.add_argument("--title", help="Case-insensitive title substring matcher")
+    rate.add_argument("--index", type=int, help="Zero-based music tab index from `status`")
+    rate.add_argument("--rate", type=float, required=True)
+    rate.set_defaults(func=command_set_rate)
+
+    analyze = subparsers.add_parser("analyze-tab", help="Analyze one existing music tab")
+    analyze.add_argument("--port", type=int, default=9333)
+    analyze.add_argument("--title", help="Case-insensitive title substring matcher")
+    analyze.add_argument("--index", type=int, help="Zero-based music tab index from `status`")
+    analyze.add_argument("--seconds", type=float, default=6.0)
+    analyze.add_argument("--interval-ms", type=int, default=50)
+    analyze.set_defaults(func=command_analyze_tab)
+
+    volume = subparsers.add_parser("set-volume", help="Set volume on one existing music tab")
+    volume.add_argument("--port", type=int, default=9333)
+    volume.add_argument("--title", help="Case-insensitive title substring matcher")
+    volume.add_argument("--index", type=int, help="Zero-based music tab index from `status`")
+    volume.add_argument("--volume", type=float, required=True)
+    volume.add_argument("--mute", action="store_true")
+    volume.add_argument("--unmute", action="store_true")
+    volume.set_defaults(func=command_set_volume)
+
+    crossfade = subparsers.add_parser("crossfade", help="Crossfade between two existing music tabs")
+    crossfade.add_argument("--port", type=int, default=9333)
+    crossfade.add_argument("--from-title", help="Case-insensitive title substring for outgoing tab")
+    crossfade.add_argument("--from-index", type=int, help="Outgoing tab index")
+    crossfade.add_argument("--to-title", help="Case-insensitive title substring for incoming tab")
+    crossfade.add_argument("--to-index", type=int, help="Incoming tab index")
+    crossfade.add_argument("--seconds", type=float, default=8.0)
+    crossfade.add_argument("--steps", type=int, default=32)
+    crossfade.add_argument("--shape", choices=["equal-power", "linear"], default="equal-power")
+    crossfade.set_defaults(func=command_crossfade)
+
+    staged = subparsers.add_parser(
+        "staged-mix",
+        help="DJ-style staged transition: introduce next track, hold overlap, then hand off",
+    )
+    staged.add_argument("--port", type=int, default=9333)
+    staged.add_argument("--from-title", help="Case-insensitive title substring for outgoing tab")
+    staged.add_argument("--from-index", type=int, help="Outgoing tab index")
+    staged.add_argument("--to-title", help="Case-insensitive title substring for incoming tab")
+    staged.add_argument("--to-index", type=int, help="Incoming tab index")
+    staged.add_argument("--seconds", type=float, default=12.0)
+    staged.add_argument("--steps", type=int, default=48)
+    staged.set_defaults(func=command_staged_mix)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
+
+```

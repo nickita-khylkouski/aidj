@@ -1,0 +1,1102 @@
+You are Claude Opus acting as one member of a 6-agent technical audit team reviewing a local DJ tooling stack.
+
+Instructions:
+- Produce a very technical audit in Markdown.
+- Focus on logical errors, race conditions, architecture problems, bad assumptions, edge cases, and things that could go wrong but are still in scope.
+- Cite exact file paths and function names from the provided excerpts.
+- Explain why each issue matters and how it could fail in practice.
+- Prefer findings over compliments.
+- Do not suggest unrelated product ideas.
+- Do not write code patches; write an audit report.
+- Start with a section called Findings.
+- For each finding, include Severity, Evidence, Why it fails, and Recommended fix direction.
+- End with Residual Risks.
+
+Lens:
+Audit transition execution logic, preset selection, fade/effect timing, state-machine mistakes, and why transitions may skip, jump, leak, or feel wrong.
+
+Code context:
+## scripts/dj_tools.py:1602-1637 :: run_fade
+```python
+def run_fade(args: argparse.Namespace) -> dict[str, object]:
+    cdp = ChromeCDP(args.port)
+    roles = resolve_roles(args.port)
+    if args.from_role not in roles or args.to_role not in roles:
+        raise SystemExit("Both from-role and to-role must resolve to live tabs")
+    if args.from_role == args.to_role:
+        raise SystemExit("from-role and to-role must be different")
+
+    from_page, _from_status = roles[args.from_role]
+    to_page, _to_status = roles[args.to_role]
+    seconds = max(0.0, float(args.seconds))
+    cdp.eval(from_page, persistent_audio_control_script(volume=1.0, muted=False))
+    cdp.eval(to_page, persistent_audio_control_script(volume=0.0, muted=False))
+
+    duration_ms = int(round(seconds * 1000))
+    from_script = volume_ramp_script(mode=args.mode, side="from", duration_ms=duration_ms)
+    to_script = volume_ramp_script(mode=args.mode, side="to", duration_ms=duration_ms)
+    cdp.eval(from_page, from_script)
+    cdp.eval(to_page, to_script)
+    if seconds > 0:
+        time.sleep(seconds + 0.15)
+
+    final_from = reapply_role_controls(args.from_role, volume=0.0, muted=True, port=args.port)
+    final_to = reapply_role_controls(args.to_role, volume=1.0, muted=False, port=args.port)
+    return {
+        "from": {
+            "role": args.from_role,
+            "status": final_from,
+        },
+        "to": {
+            "role": args.to_role,
+            "status": final_to,
+        },
+        "seconds": seconds,
+        "mode": args.mode,
+    }
+```
+
+## scripts/dj_tools.py:1640-1659 :: infer_simple_transition_roles
+```python
+def infer_simple_transition_roles(port: int = PORT) -> tuple[str, str]:
+    roles = resolve_roles(port)
+    if "direct" not in roles or "routed" not in roles:
+        raise SystemExit("Both direct and routed roles must be live")
+
+    def role_level(role: str) -> float:
+        _page, status = roles[role]
+        volumes = status.get("volume") if isinstance(status, dict) else None
+        muted = status.get("muted") if isinstance(status, dict) else None
+        if isinstance(muted, list) and muted and muted[0] is True:
+            return 0.0
+        if isinstance(volumes, list) and volumes and isinstance(volumes[0], (int, float)):
+            return float(volumes[0])
+        return 0.0
+
+    direct_level = role_level("direct")
+    routed_level = role_level("routed")
+    if direct_level >= routed_level:
+        return "direct", "routed"
+    return "routed", "direct"
+```
+
+## scripts/dj_tools.py:1662-1686 :: run_simple_transition
+```python
+def run_simple_transition(args: argparse.Namespace) -> dict[str, object]:
+    from_role = args.from_role
+    to_role = args.to_role
+    if from_role is None or to_role is None:
+        from_role, to_role = infer_simple_transition_roles(args.port)
+
+    readiness = ensure_role_playing(to_role, port=args.port, timeout=max(2.0, float(args.ready_timeout)))
+    fade_payload = run_fade(
+        argparse.Namespace(
+            from_role=from_role,
+            to_role=to_role,
+            mode=args.mode,
+            seconds=args.seconds,
+            steps=args.steps,
+            port=args.port,
+        )
+    )
+    return {
+        "kind": "simple-transition",
+        "from_role": from_role,
+        "to_role": to_role,
+        "ready_timeout": float(args.ready_timeout),
+        "target_readiness": readiness,
+        "fade": fade_payload,
+    }
+```
+
+## scripts/dj_tools.py:1689-1690 :: command_fade
+```python
+def command_fade(args: argparse.Namespace) -> None:
+    print(json.dumps(run_fade(args), indent=2))
+```
+
+## scripts/dj_tools.py:1693-1694 :: command_simple_transition
+```python
+def command_simple_transition(args: argparse.Namespace) -> None:
+    print(json.dumps(run_simple_transition(args), indent=2))
+```
+
+## scripts/dj_tools.py:1697-1805 :: run_bass_swap_transition
+```python
+def run_bass_swap_transition(
+    from_role: str,
+    to_role: str,
+    *,
+    seconds: float,
+    steps: int,
+    port: int = PORT,
+    incoming_low_start: float = 0.18,
+) -> dict[str, object]:
+    if to_role != "routed":
+        raise SystemExit("bass-swap currently requires the incoming track to be on the routed role")
+
+    total_seconds = max(1.5, float(seconds))
+    total_steps = max(6, int(steps))
+    step_seconds = total_seconds / total_steps
+    router_control = read_router_control()
+    base_gain = float(router_control.get("gain", 1.35))
+    max_gain = min(1.7, max(base_gain * 1.15, base_gain + 0.15))
+    min_gain = max(1.0, base_gain * 0.95)
+
+    lock_role_queue(from_role, port=port)
+    lock_role_queue(to_role, port=port)
+    set_role_volume(from_role, 1.0, port=port, muted=False)
+    set_role_volume(to_role, 0.0, port=port, muted=True)
+    write_router_control(gain=base_gain, low_gain=incoming_low_start, mid_gain=1.0, high_gain=1.0)
+    baseline_samples = []
+    for _ in range(5):
+        baseline_samples.append(sample_role_rms(from_role, seconds=0.18, interval_ms=25, port=port))
+        time.sleep(0.04)
+    positive_baseline = [sample for sample in baseline_samples if sample > 0]
+    baseline_rms = max(1e-4, float(statistics.median(positive_baseline) if positive_baseline else 1e-4))
+    telemetry: list[dict[str, float]] = []
+    started_at = time.monotonic()
+    combined_history = [baseline_rms]
+
+    for index in range(total_steps + 1):
+        progress = index / total_steps
+        theta = progress * (math.pi / 2.0)
+        outgoing_volume = math.cos(theta)
+        incoming_volume = math.sin(theta)
+
+        if progress < 0.45:
+            low_gain = incoming_low_start
+        elif progress < 0.8:
+            inner = (progress - 0.45) / 0.35
+            low_gain = incoming_low_start + (0.95 - incoming_low_start) * inner
+        else:
+            inner = (progress - 0.8) / 0.2
+            low_gain = 0.95 + 0.05 * inner
+
+        set_role_volume(to_role, incoming_volume, port=port, muted=(incoming_volume <= 1e-4))
+        write_router_control(gain=base_gain, low_gain=low_gain)
+        set_role_volume(from_role, outgoing_volume, port=port, muted=(outgoing_volume <= 1e-4))
+        settle = step_seconds * 0.55
+        if index < total_steps:
+            time.sleep(settle)
+
+        outgoing_rms = sample_role_rms(from_role, seconds=0.18, interval_ms=25, port=port)
+        incoming_rms = sample_role_rms(to_role, seconds=0.18, interval_ms=25, port=port)
+        combined_rms = math.sqrt(outgoing_rms * outgoing_rms + incoming_rms * incoming_rms)
+        combined_history.append(combined_rms)
+        combined_history = combined_history[-5:]
+        smoothed_combined = float(statistics.median(combined_history))
+        if smoothed_combined > 1e-4:
+            correction = max(0.94, min(1.1, baseline_rms / smoothed_combined))
+        else:
+            correction = 1.0
+        gain_boost = base_gain * correction
+        adjusted_gain = max(min_gain, min(max_gain, gain_boost))
+        write_router_control(gain=adjusted_gain, low_gain=low_gain)
+        telemetry.append(
+            {
+                "elapsed": round(time.monotonic() - started_at, 3),
+                "progress": round(progress, 4),
+                "from_volume": round(outgoing_volume, 4),
+                "to_volume": round(incoming_volume, 4),
+                "from_rms": outgoing_rms,
+                "to_rms": incoming_rms,
+                "combined_rms": combined_rms,
+                "smoothed_combined_rms": smoothed_combined,
+                "target_rms": baseline_rms,
+                "router_gain": adjusted_gain,
+                "low_gain": low_gain,
+            }
+        )
+        if index < total_steps:
+            remainder = max(0.0, step_seconds - settle)
+            if remainder > 0:
+                time.sleep(remainder)
+
+    final_from = reapply_role_controls(from_role, volume=0.0, muted=True, port=port)
+    final_to = reapply_role_controls(to_role, volume=1.0, muted=False, port=port)
+    write_router_control(gain=base_gain, low_gain=1.0)
+    graph = save_transition_graph(telemetry, baseline_rms)
+    summary = summarize_transition_telemetry(telemetry, baseline_rms)
+    return {
+        "from": {"role": from_role, "status": final_from},
+        "to": {"role": to_role, "status": final_to},
+        "preset": "bass-swap",
+        "seconds": total_seconds,
+        "steps": total_steps,
+        "telemetry": {
+            "points": len(telemetry),
+            "target_rms": baseline_rms,
+            "summary": summary,
+            "json": str(graph["json"]),
+            "png": str(graph["png"]),
+        },
+    }
+```
+
+## scripts/dj_tools.py:2709-2713 :: phrase_wait_seconds
+```python
+def phrase_wait_seconds(current_time: float, bpm: float, beats: int = 8) -> float:
+    beat = 60.0 / bpm
+    phrase = beat * beats
+    remainder = current_time % phrase
+    return phrase - remainder if remainder > 0 else 0.0
+```
+
+## scripts/dj_tools.py:2716-2752 :: choose_live_transition_pairing
+```python
+def choose_live_transition_pairing(
+    detection: dict[str, object],
+    *,
+    current_source_time: float,
+    min_lead_seconds: float = 1.0,
+    max_wait_seconds: float = 48.0,
+) -> dict[str, object]:
+    pairings = detection.get("pairings")
+    if not isinstance(pairings, list) or not pairings:
+        raise SystemExit("No transition pairings available")
+    future: list[dict[str, object]] = []
+    fallback: list[dict[str, object]] = []
+    for pairing in pairings:
+        if not isinstance(pairing, dict):
+            continue
+        boundary = pairing.get("source_boundary_seconds")
+        if not isinstance(boundary, (int, float)):
+            continue
+        delta = float(boundary) - current_source_time
+        if delta >= min_lead_seconds and delta <= max_wait_seconds:
+            enriched = dict(pairing)
+            enriched["wait_seconds"] = round(delta, 3)
+            future.append(enriched)
+        elif delta >= -2.0:
+            enriched = dict(pairing)
+            enriched["wait_seconds"] = max(0.0, round(delta, 3))
+            fallback.append(enriched)
+    if future:
+        return max(future, key=lambda item: float(item.get("score", 0.0)))
+    if fallback:
+        return max(fallback, key=lambda item: float(item.get("score", 0.0)))
+    best = pairings[0]
+    if not isinstance(best, dict):
+        raise SystemExit("Invalid transition pairing payload")
+    chosen = dict(best)
+    chosen["wait_seconds"] = 0.0
+    return chosen
+```
+
+## scripts/dj_tools.py:2755-2789 :: mapped_live_source_time
+```python
+def mapped_live_source_time(
+    structure: dict[str, object],
+    status: dict[str, object],
+) -> tuple[float | None, dict[str, float | bool]]:
+    analysis = structure.get("analysis") if isinstance(structure.get("analysis"), dict) else {}
+    analyzed_duration = analysis.get("duration_seconds")
+    duration_list = status.get("duration") if isinstance(status, dict) else None
+    current_time_list = status.get("currentTime") if isinstance(status, dict) else None
+    live_duration = float(duration_list[0]) if duration_list else None
+    live_current_time = float(current_time_list[0]) if current_time_list else None
+    if live_current_time is None or not isinstance(analyzed_duration, (int, float)):
+        return None, {"usable": False}
+    analyzed_duration = float(analyzed_duration)
+    if live_duration and live_duration > 1e-3:
+        ratio = analyzed_duration / live_duration
+        if 0.67 <= ratio <= 1.5:
+            return live_current_time * ratio, {
+                "usable": True,
+                "scale": ratio,
+                "ratio": ratio,
+                "live_duration": live_duration,
+                "analyzed_duration": analyzed_duration,
+            }
+        return None, {
+            "usable": False,
+            "ratio": ratio,
+            "live_duration": live_duration,
+            "analyzed_duration": analyzed_duration,
+        }
+    return live_current_time, {
+        "usable": True,
+        "ratio": 1.0,
+        "live_duration": 0.0,
+        "analyzed_duration": analyzed_duration,
+    }
+```
+
+## scripts/dj_tools.py:2792-2849 :: preset_args_for_pairing
+```python
+def preset_args_for_pairing(pairing: dict[str, object], args: argparse.Namespace) -> argparse.Namespace:
+    transition = str(pairing.get("recommended_transition") or "transform-swap")
+    source_label = str(pairing.get("source_label") or "")
+    target_label = str(pairing.get("target_label") or "")
+
+    if transition == "bass-swap":
+        fade_seconds = 4.6 if source_label == "outro" and target_label == "intro" else max(4.0, min(6.0, args.seconds))
+        return argparse.Namespace(
+            name="bass-swap",
+            from_role=args.from_role,
+            to_role=args.to_role,
+            effect_seconds=0.0,
+            lead_in=0.0,
+            fade_seconds=fade_seconds,
+            steps=max(10, min(14, args.steps)),
+            loop_seconds=0.5,
+            gate_ms=125,
+            port=args.port,
+        )
+    if transition == "loop-roll-swap":
+        effect_seconds = 0.85 if target_label == "intro" else 1.0
+        return argparse.Namespace(
+            name="loop-roll-swap",
+            from_role=args.from_role,
+            to_role=args.to_role,
+            effect_seconds=effect_seconds,
+            lead_in=0.12,
+            fade_seconds=1.3,
+            steps=max(8, min(12, args.steps)),
+            loop_seconds=0.5,
+            gate_ms=100,
+            port=args.port,
+        )
+    if transition == "power-off-swap":
+        return argparse.Namespace(
+            name="transform-swap",
+            from_role=args.from_role,
+            to_role=args.to_role,
+            effect_seconds=0.8,
+            lead_in=0.1,
+            fade_seconds=1.0,
+            steps=max(8, min(12, args.steps)),
+            loop_seconds=0.5,
+            gate_ms=90,
+            port=args.port,
+        )
+    return argparse.Namespace(
+        name="transform-swap",
+        from_role=args.from_role,
+        to_role=args.to_role,
+        effect_seconds=0.8,
+        lead_in=0.1,
+        fade_seconds=1.0,
+        steps=max(8, min(12, args.steps)),
+        loop_seconds=0.5,
+        gate_ms=90,
+        port=args.port,
+    )
+```
+
+## scripts/dj_tools.py:2852-3015 :: command_assist
+```python
+def command_assist(args: argparse.Namespace) -> None:
+    index_payload = None
+    index_path = Path(args.index_path)
+    if index_path.exists():
+        index_payload = load_index(index_path)
+    analysis_from = analyze_role(args.from_role, args.analyze_seconds, port=args.port)
+    analysis_to = analyze_role(args.to_role, args.analyze_seconds, port=args.port)
+    from_analysis = analysis_from.get("analysis") if isinstance(analysis_from.get("analysis"), dict) else {}
+    to_analysis = analysis_to.get("analysis") if isinstance(analysis_to.get("analysis"), dict) else {}
+    from_bpm = ((from_analysis.get("bpm") or {}) if isinstance(from_analysis, dict) else {})
+    to_bpm = ((to_analysis.get("bpm") or {}) if isinstance(to_analysis, dict) else {})
+    source_record = None
+    target_record = None
+    structure_plan = None
+    preset_namespace = None
+    cue_result = None
+    if index_payload:
+        try:
+            source_record, source_status = current_track_record_for_role(args.from_role, port=args.port, index_payload=index_payload)
+            target_record, _target_status = current_track_record_for_role(args.to_role, port=args.port, index_payload=index_payload)
+            detection = detect_transition_windows_between(source_record, target_record)
+            mapped_time, timing_meta = mapped_live_source_time(detection.get("source_structure") if isinstance(detection, dict) else {}, source_status)
+            if mapped_time is not None:
+                structure_plan = choose_live_transition_pairing(
+                    detection,
+                    current_source_time=mapped_time,
+                    min_lead_seconds=max(0.75, float(args.min_structure_lead)),
+                    max_wait_seconds=max(8.0, float(args.max_structure_wait)),
+                )
+                if isinstance(structure_plan, dict):
+                    structure_plan["timing_meta"] = timing_meta
+                    preset_namespace = preset_args_for_pairing(structure_plan, args)
+            else:
+                structure_plan = {"timing_meta": timing_meta, "warning": "live duration does not match analyzed structure closely enough"}
+            target_entry_seconds = structure_plan.get("target_entry_seconds")
+            if isinstance(target_entry_seconds, (int, float)):
+                cdp = ChromeCDP(args.port)
+                page, _status = role_page_and_status(args.to_role, port=args.port)
+                cue_result = cdp.eval(page, transport_script(action="seek-abs", seconds=float(target_entry_seconds)))
+                time.sleep(min(1.0, args.analyze_seconds / 3))
+                readiness = ensure_role_playing(args.to_role, port=args.port, timeout=3.5)
+                if isinstance(cue_result, dict):
+                    cue_result["readiness"] = readiness
+        except Exception as exc:
+            structure_plan = {"error": str(exc)}
+
+    recommendation = recommend_transition(
+        from_analysis if args.from_role == "direct" else to_analysis,
+        to_analysis if args.to_role == "routed" else from_analysis,
+    )
+
+    wait_seconds = 0.0
+    from_status = analysis_from.get("status") or {}
+    if structure_plan and isinstance(structure_plan, dict) and structure_plan.get("wait_seconds") is not None:
+        wait_seconds = float(structure_plan["wait_seconds"])
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+    elif args.wait_phrase and isinstance(from_bpm, dict) and from_bpm.get("bpm"):
+        current_time_list = from_status.get("currentTime") if isinstance(from_status, dict) else None
+        current_time = float(current_time_list[0]) if current_time_list else 0.0
+        wait_seconds = min(16.0, phrase_wait_seconds(current_time, float(from_bpm["bpm"]), beats=args.phrase_beats))
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+
+    if args.to_role == "routed":
+        write_router_control(low_gain=args.incoming_low_gain, mid_gain=1.0, high_gain=1.05)
+    chosen_mode = args.mode
+    if args.mode == "auto":
+        chosen_mode = "staged" if recommendation["transition"] == "staged" else "crossfade"
+
+    if preset_namespace is not None:
+        command_preset(preset_namespace)
+        if args.to_role == "routed":
+            write_router_control(low_gain=1.0)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "wait_seconds": wait_seconds,
+                    "from_bpm": from_bpm,
+                    "to_bpm": to_bpm,
+                    "recommendation": recommendation,
+                    "structure_plan": structure_plan,
+                    "cue_result": cue_result,
+                    "source_track": source_record,
+                    "target_track": target_record,
+                },
+                indent=2,
+            )
+        )
+        return
+
+    if recommendation["transition"] == "loop-roll-swap":
+        command_preset(
+            argparse.Namespace(
+                name="loop-roll-swap",
+                from_role=args.from_role,
+                to_role=args.to_role,
+                effect_seconds=2.0,
+                lead_in=0.6,
+                fade_seconds=max(3.0, min(6.0, args.seconds)),
+                steps=max(16, min(32, args.steps)),
+                loop_seconds=0.5,
+                gate_ms=125,
+                port=args.port,
+            )
+        )
+    elif recommendation["transition"] == "bass-swap":
+        command_preset(
+            argparse.Namespace(
+                name="bass-swap",
+                from_role=args.from_role,
+                to_role=args.to_role,
+                effect_seconds=0.0,
+                lead_in=0.0,
+                fade_seconds=max(5.0, min(8.0, args.seconds)),
+                steps=max(10, min(18, args.steps)),
+                loop_seconds=0.5,
+                gate_ms=125,
+                port=args.port,
+            )
+        )
+    elif recommendation["transition"] == "power-off-swap":
+        command_preset(
+            argparse.Namespace(
+                name="power-off-swap",
+                from_role=args.from_role,
+                to_role=args.to_role,
+                effect_seconds=2.0,
+                lead_in=0.5,
+                fade_seconds=max(2.5, min(5.0, args.seconds)),
+                steps=max(16, min(24, args.steps)),
+                loop_seconds=0.5,
+                gate_ms=125,
+                port=args.port,
+            )
+        )
+    else:
+        command_fade(
+            argparse.Namespace(
+                from_role=args.from_role,
+                to_role=args.to_role,
+                mode=chosen_mode,
+                seconds=args.seconds,
+                steps=args.steps,
+                port=args.port,
+            )
+        )
+    if args.to_role == "routed":
+        write_router_control(low_gain=1.0)
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "wait_seconds": wait_seconds,
+                "from_bpm": from_bpm,
+                "to_bpm": to_bpm,
+                "recommendation": recommendation,
+                "structure_plan": structure_plan,
+                "cue_result": cue_result,
+            },
+            indent=2,
+        )
+    )
+```
+
+## scripts/dj_tools.py:3018-3089 :: effect_script
+```python
+def effect_script(effect: str, *, seconds: float, loop_seconds: float, gate_ms: int) -> str:
+    if effect == "loop-roll":
+        return f"""
+(() => {{
+  const element = document.querySelector('audio,video');
+  if (!element) return {{ ok: false, error: 'no-media-element' }};
+  const startTime = element.currentTime;
+  const startedAt = performance.now();
+  const durationMs = {seconds * 1000!r};
+  const loopSeconds = {loop_seconds!r};
+  window.__codexEffectTimer && clearInterval(window.__codexEffectTimer);
+  window.__codexEffectFinish && clearTimeout(window.__codexEffectFinish);
+  window.__codexEffectTimer = setInterval(() => {{
+    const elapsed = (performance.now() - startedAt) / 1000;
+    const loopEnd = startTime + loopSeconds;
+    if (element.currentTime >= loopEnd || element.currentTime < startTime) {{
+      element.currentTime = startTime;
+    }}
+    if (elapsed >= durationMs / 1000) {{
+      clearInterval(window.__codexEffectTimer);
+    }}
+  }}, 25);
+  window.__codexEffectFinish = setTimeout(() => {{
+    const elapsed = (performance.now() - startedAt) / 1000;
+    clearInterval(window.__codexEffectTimer);
+    element.currentTime = startTime + elapsed;
+  }}, durationMs);
+  return {{ ok: true, effect: 'loop-roll', startTime, loopSeconds, durationMs }};
+}})()
+""".strip()
+    if effect == "power-off":
+        return f"""
+(() => {{
+  const element = document.querySelector('audio,video');
+  if (!element) return {{ ok: false, error: 'no-media-element' }};
+  const durationMs = {seconds * 1000!r};
+  const startedAt = performance.now();
+  const startRate = element.playbackRate || 1;
+  window.__codexEffectTimer && clearInterval(window.__codexEffectTimer);
+  window.__codexEffectTimer = setInterval(() => {{
+    const progress = Math.min(1, (performance.now() - startedAt) / durationMs);
+    const rate = Math.max(0.1, startRate * (1 - 0.85 * progress));
+    element.playbackRate = rate;
+    if (progress >= 1) clearInterval(window.__codexEffectTimer);
+  }}, 30);
+  return {{ ok: true, effect: 'power-off', durationMs, startRate }};
+}})()
+""".strip()
+    if effect == "transform":
+        return f"""
+(() => {{
+  const element = document.querySelector('audio,video');
+  if (!element) return {{ ok: false, error: 'no-media-element' }};
+  const durationMs = {seconds * 1000!r};
+  const gateMs = {gate_ms!r};
+  const startVolume = element.volume;
+  const startedAt = performance.now();
+  let on = true;
+  window.__codexEffectTimer && clearInterval(window.__codexEffectTimer);
+  window.__codexEffectFinish && clearTimeout(window.__codexEffectFinish);
+  window.__codexEffectTimer = setInterval(() => {{
+    on = !on;
+    element.volume = on ? startVolume : 0;
+  }}, gateMs);
+  window.__codexEffectFinish = setTimeout(() => {{
+    clearInterval(window.__codexEffectTimer);
+    element.volume = startVolume;
+  }}, durationMs);
+  return {{ ok: true, effect: 'transform', durationMs, gateMs }};
+}})()
+""".strip()
+    raise SystemExit(f"Unsupported effect: {effect}")
+```
+
+## scripts/dj_tools.py:3092-3099 :: run_effect
+```python
+def run_effect(role: str, *, effect: str, seconds: float, loop_seconds: float, gate_ms: int, port: int = PORT) -> dict[str, object]:
+    cdp = ChromeCDP(port)
+    roles = resolve_roles(port)
+    if role not in roles:
+        raise SystemExit(f"Role not found: {role}")
+    page, status = roles[role]
+    result = cdp.eval(page, effect_script(effect, seconds=seconds, loop_seconds=loop_seconds, gate_ms=gate_ms))
+    return {"role": role, "effect": result, "status": status}
+```
+
+## scripts/dj_tools.py:3102-3115 :: command_effect
+```python
+def command_effect(args: argparse.Namespace) -> None:
+    print(
+        json.dumps(
+            run_effect(
+                args.role,
+                effect=args.effect,
+                seconds=args.seconds,
+                loop_seconds=args.loop_seconds,
+                gate_ms=args.gate_ms,
+                port=args.port,
+            ),
+            indent=2,
+        )
+    )
+```
+
+## scripts/dj_tools.py:3118-3240 :: command_preset
+```python
+def command_preset(args: argparse.Namespace) -> None:
+    start = time.perf_counter()
+    roles = resolve_roles(args.port)
+    cdp = ChromeCDP(args.port)
+    queue_from = ensure_queue_locked(args.from_role, port=args.port, cdp=cdp, roles=roles)
+    queue_to = ensure_queue_locked(args.to_role, port=args.port, cdp=cdp, roles=roles)
+    readiness = ensure_role_playing(args.to_role, port=args.port, timeout=3.0)
+    if args.name == "bass-swap":
+        payload = run_bass_swap_transition(
+            args.from_role,
+            args.to_role,
+            seconds=args.fade_seconds,
+            steps=args.steps,
+            port=args.port,
+        )
+        payload["debug"] = {
+            "queue_from": queue_from,
+            "queue_to": queue_to,
+            "incoming_readiness": readiness,
+            "elapsed_seconds": round(time.perf_counter() - start, 3),
+        }
+        print(json.dumps(payload, indent=2))
+        return
+    if args.name == "loop-roll-swap":
+        effect_result = run_effect(
+            args.from_role,
+            effect="loop-roll",
+            seconds=args.effect_seconds,
+            loop_seconds=args.loop_seconds,
+            gate_ms=args.gate_ms,
+            port=args.port,
+        )
+        time.sleep(max(0.0, args.lead_in))
+        fade_payload = run_fade(
+            argparse.Namespace(
+                from_role=args.from_role,
+                to_role=args.to_role,
+                mode="crossfade",
+                seconds=args.fade_seconds,
+                steps=args.steps,
+                port=args.port,
+            )
+        )
+        payload = {
+            "preset": args.name,
+            "effect": effect_result,
+            "fade": fade_payload,
+            "debug": {
+                "queue_from": queue_from,
+                "queue_to": queue_to,
+                "incoming_readiness": readiness,
+                "elapsed_seconds": round(time.perf_counter() - start, 3),
+            },
+        }
+        print(json.dumps(payload, indent=2))
+        return
+    if args.name == "power-off-swap":
+        effect_result = run_effect(
+            args.from_role,
+            effect="power-off",
+            seconds=args.effect_seconds,
+            loop_seconds=args.loop_seconds,
+            gate_ms=args.gate_ms,
+            port=args.port,
+        )
+        time.sleep(max(0.0, args.lead_in))
+        fade_payload = run_fade(
+            argparse.Namespace(
+                from_role=args.from_role,
+                to_role=args.to_role,
+                mode="crossfade",
+                seconds=args.fade_seconds,
+                steps=args.steps,
+                port=args.port,
+            )
+        )
+        payload = {
+            "preset": args.name,
+            "effect": effect_result,
+            "fade": fade_payload,
+            "debug": {
+                "queue_from": queue_from,
+                "queue_to": queue_to,
+                "incoming_readiness": readiness,
+                "elapsed_seconds": round(time.perf_counter() - start, 3),
+            },
+        }
+        print(json.dumps(payload, indent=2))
+        return
+    if args.name == "transform-swap":
+        effect_result = run_effect(
+            args.from_role,
+            effect="transform",
+            seconds=args.effect_seconds,
+            loop_seconds=args.loop_seconds,
+            gate_ms=args.gate_ms,
+            port=args.port,
+        )
+        time.sleep(max(0.0, args.lead_in))
+        fade_payload = run_fade(
+            argparse.Namespace(
+                from_role=args.from_role,
+                to_role=args.to_role,
+                mode="crossfade",
+                seconds=max(0.35, float(args.fade_seconds)),
+                steps=max(6, int(args.steps)),
+                port=args.port,
+            )
+        )
+        payload = {
+            "preset": args.name,
+            "effect": effect_result,
+            "fade": fade_payload,
+            "debug": {
+                "queue_from": queue_from,
+                "queue_to": queue_to,
+                "incoming_readiness": readiness,
+                "elapsed_seconds": round(time.perf_counter() - start, 3),
+            },
+        }
+        print(json.dumps(payload, indent=2))
+        return
+    raise SystemExit(f"Unsupported preset: {args.name}")
+```
+
+## scripts/djm_autofade.py
+```python
+#!/usr/bin/env python3
+"""Beat-aware software autofade between two browser-routed DJM inputs."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import signal
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import sounddevice as sd
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from chrome_audio_split import ChromeCDP, find_page  # noqa: E402
+from djm_blend import StereoBuffer, TARGET_DEVICE, find_device, open_stereo_input, parse_pair  # noqa: E402
+
+
+def onset_envelope(audio: np.ndarray, samplerate: int, env_rate: int = 200) -> np.ndarray:
+    if audio.ndim == 2:
+        mono = audio.mean(axis=1)
+    else:
+        mono = audio
+    if mono.size < samplerate:
+        return np.zeros(0, dtype=np.float32)
+    mono = mono.astype(np.float32)
+    diff = np.diff(mono, prepend=mono[0])
+    env = np.abs(diff)
+    smooth = max(1, samplerate // 200)
+    kernel = np.ones(smooth, dtype=np.float32) / np.float32(smooth)
+    env = np.convolve(env, kernel, mode="same")
+    step = max(1, samplerate // env_rate)
+    env = env[::step]
+    env -= env.mean() if env.size else 0
+    env = np.maximum(env, 0)
+    return env.astype(np.float32)
+
+
+@dataclass
+class TempoEstimate:
+    bpm: float
+    confidence: float
+    next_beat_delay: float
+
+
+def estimate_tempo(audio: np.ndarray, samplerate: int) -> TempoEstimate | None:
+    env_rate = 200
+    env = onset_envelope(audio, samplerate, env_rate=env_rate)
+    if env.size < env_rate * 8:
+        return None
+    min_bpm = 80.0
+    max_bpm = 170.0
+    min_lag = int(env_rate * 60.0 / max_bpm)
+    max_lag = int(env_rate * 60.0 / min_bpm)
+    if max_lag >= env.size:
+        max_lag = env.size - 1
+    if min_lag >= max_lag:
+        return None
+
+    corr = np.array(
+        [float(np.dot(env[:-lag], env[lag:])) for lag in range(min_lag, max_lag + 1)],
+        dtype=np.float64,
+    )
+    if not np.any(corr > 0):
+        return None
+    best_index = int(np.argmax(corr))
+    best_lag = min_lag + best_index
+    bpm = 60.0 * env_rate / float(best_lag)
+    sorted_corr = np.sort(corr)
+    second = float(sorted_corr[-2]) if sorted_corr.size >= 2 else 1e-9
+    confidence = float(corr[best_index] / max(second, 1e-9))
+
+    period = env_rate * 60.0 / bpm
+    phase_candidates = max(1, int(round(period)))
+    best_phase = 0
+    best_phase_score = -1.0
+    for offset in range(phase_candidates):
+        positions = offset + np.arange(0, env.size, period)
+        indices = np.clip(np.round(positions).astype(int), 0, env.size - 1)
+        score = float(env[indices].sum())
+        if score > best_phase_score:
+            best_phase_score = score
+            best_phase = offset
+
+    last_index = env.size - 1
+    beats_since_phase = max(0.0, (last_index - best_phase) / period)
+    next_beat_index = best_phase + math.ceil(beats_since_phase) * period
+    if next_beat_index <= last_index:
+        next_beat_index += period
+    next_beat_delay = max(0.0, (next_beat_index - last_index) / env_rate)
+    return TempoEstimate(bpm=bpm, confidence=confidence, next_beat_delay=next_beat_delay)
+
+
+class RollingCapture:
+    def __init__(self, channels: int, samplerate: int, seconds: float = 24.0) -> None:
+        self.channels = channels
+        self.max_frames = int(seconds * samplerate)
+        self.buffer = np.zeros((0, channels), dtype=np.float32)
+        self._lock = threading.Lock()
+
+    def push(self, chunk: np.ndarray) -> None:
+        stereo = np.zeros((chunk.shape[0], self.channels), dtype=np.float32)
+        width = min(self.channels, chunk.shape[1])
+        stereo[:, :width] = chunk[:, :width]
+        with self._lock:
+            self.buffer = np.concatenate((self.buffer, stereo), axis=0)
+            if self.buffer.shape[0] > self.max_frames:
+                self.buffer = self.buffer[-self.max_frames :]
+
+    def snapshot(self) -> np.ndarray:
+        with self._lock:
+            return self.buffer.copy()
+
+
+@dataclass
+class FadeState:
+    start_time: float | None = None
+    duration: float = 0.0
+
+
+def set_tab_rate(port: int, *, title: str | None, index: int | None, rate: float) -> dict[str, object]:
+    cdp = ChromeCDP(port)
+    page = find_page(cdp, title_substring=title, index=index)
+    result = cdp.eval(page, f"""
+(() => {{
+  const rate = {rate!r};
+  const elements = [...document.querySelectorAll('audio,video')];
+  elements.forEach(element => {{
+    element.preservesPitch = true;
+    element.playbackRate = rate;
+  }});
+  return {{
+    title: document.title,
+    playbackRate: elements.map(element => element.playbackRate),
+    mediaCount: elements.length
+  }};
+}})()
+""")
+    return result
+
+
+def route_and_fade(
+    *,
+    input_a_name: str,
+    input_b_name: str,
+    pair_a: str,
+    pair_b: str,
+    samplerate: int,
+    blocksize: int,
+    port: int,
+    incoming_title: str | None,
+    incoming_index: int | None,
+    settle_seconds: float,
+    fade_beats: int,
+    max_rate_adjust: float,
+) -> None:
+    input_a = find_device(input_a_name, wants_input=True)
+    input_b = find_device(input_b_name, wants_input=True)
+    output = find_device(TARGET_DEVICE, wants_output=True)
+    out_a1, out_a2 = parse_pair(pair_a)
+    out_b1, out_b2 = parse_pair(pair_b)
+
+    if output.output_channels < max(out_a1, out_a2, out_b1, out_b2) + 1:
+        raise SystemExit("DJM output device does not expose the requested channel pairs")
+
+    buffer_a = StereoBuffer(input_a.input_channels)
+    buffer_b = StereoBuffer(input_b.input_channels)
+    capture_a = RollingCapture(2, samplerate)
+    capture_b = RollingCapture(2, samplerate)
+    fade_state = FadeState()
+
+    def input_stream(device, stereo_buffer, capture):
+        channels = min(max(device.input_channels, 1), 2)
+
+        def callback(indata, frames, time_info, status):  # noqa: ANN001
+            if status:
+                print(f"{device.name}: {status}", file=sys.stderr)
+            chunk = np.asarray(indata, dtype=np.float32)
+            stereo_buffer.push(chunk)
+            capture.push(chunk[:, : min(chunk.shape[1], 2)])
+
+        return sd.InputStream(
+            device=device.index,
+            samplerate=samplerate,
+            blocksize=blocksize,
+            dtype="float32",
+            channels=channels,
+            callback=callback,
+        )
+
+    def output_callback(outdata, frames, time_info, status):  # noqa: ANN001
+        if status:
+            print(f"{output.name}: {status}", file=sys.stderr)
+        chunk_a = buffer_a.read(frames)
+        chunk_b = buffer_b.read(frames)
+        now = time.monotonic()
+        if fade_state.start_time is None or fade_state.duration <= 0:
+            gain_a, gain_b = 1.0, 0.0
+        else:
+            progress = min(1.0, max(0.0, (now - fade_state.start_time) / fade_state.duration))
+            gain_a = math.cos(progress * (math.pi / 2.0))
+            gain_b = math.sin(progress * (math.pi / 2.0))
+        outdata.fill(0)
+        outdata[:, out_a1] = chunk_a[:, 0] * np.float32(gain_a)
+        outdata[:, out_a2] = chunk_a[:, 1] * np.float32(gain_a)
+        outdata[:, out_b1] = chunk_b[:, 0] * np.float32(gain_b)
+        outdata[:, out_b2] = chunk_b[:, 1] * np.float32(gain_b)
+
+    print(
+        f"Monitoring {input_a.name} and {input_b.name}; outgoing on {pair_a}, incoming on {pair_b}."
+    )
+    print("Collecting tempo data before fade.")
+
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    with input_stream(input_a, buffer_a, capture_a), input_stream(input_b, buffer_b, capture_b), sd.OutputStream(
+        device=output.index,
+        samplerate=samplerate,
+        blocksize=blocksize,
+        dtype="float32",
+        channels=output.output_channels,
+        callback=output_callback,
+    ):
+        time.sleep(settle_seconds)
+        tempo_a = estimate_tempo(capture_a.snapshot(), samplerate)
+        tempo_b = estimate_tempo(capture_b.snapshot(), samplerate)
+
+        if tempo_a is None or tempo_b is None:
+            raise SystemExit("Could not estimate tempo from one or both inputs")
+
+        print(
+            f"tempo A={tempo_a.bpm:.2f} BPM conf={tempo_a.confidence:.2f}; "
+            f"tempo B={tempo_b.bpm:.2f} BPM conf={tempo_b.confidence:.2f}"
+        )
+
+        desired_rate = max(
+            1.0 - max_rate_adjust,
+            min(1.0 + max_rate_adjust, tempo_a.bpm / tempo_b.bpm),
+        )
+        rate_result = set_tab_rate(port, title=incoming_title, index=incoming_index, rate=desired_rate)
+        print(f"set incoming playback rate -> {desired_rate:.4f} ({rate_result})")
+
+        time.sleep(4.0)
+        tempo_a = estimate_tempo(capture_a.snapshot(), samplerate) or tempo_a
+        tempo_b = estimate_tempo(capture_b.snapshot(), samplerate) or tempo_b
+        matched_bpm = (tempo_a.bpm + tempo_b.bpm) / 2.0
+        fade_duration = max(6.0, min(20.0, fade_beats * 60.0 / matched_bpm))
+        wait_delay = max(tempo_a.next_beat_delay, 0.1)
+
+        print(
+            f"matched A={tempo_a.bpm:.2f} B={tempo_b.bpm:.2f}; "
+            f"waiting {wait_delay:.2f}s for next beat, then fading over {fade_duration:.2f}s"
+        )
+        time.sleep(wait_delay)
+        fade_state.start_time = time.monotonic()
+        fade_state.duration = fade_duration
+        print("fade started")
+
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input-a", default="BlackHole 2ch")
+    parser.add_argument("--input-b", default="BlackHole 16ch")
+    parser.add_argument("--pair-a", default="1/2")
+    parser.add_argument("--pair-b", default="3/4")
+    parser.add_argument("--samplerate", type=int, default=48000)
+    parser.add_argument("--blocksize", type=int, default=256)
+    parser.add_argument("--port", type=int, default=9333)
+    parser.add_argument("--incoming-title", help="Title substring for the tab on input B")
+    parser.add_argument("--incoming-index", type=int, help="Fallback music tab index for input B")
+    parser.add_argument("--settle-seconds", type=float, default=10.0)
+    parser.add_argument("--fade-beats", type=int, default=16)
+    parser.add_argument("--max-rate-adjust", type=float, default=0.05)
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    route_and_fade(
+        input_a_name=args.input_a,
+        input_b_name=args.input_b,
+        pair_a=args.pair_a,
+        pair_b=args.pair_b,
+        samplerate=args.samplerate,
+        blocksize=args.blocksize,
+        port=args.port,
+        incoming_title=args.incoming_title,
+        incoming_index=args.incoming_index,
+        settle_seconds=args.settle_seconds,
+        fade_beats=args.fade_beats,
+        max_rate_adjust=args.max_rate_adjust,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+```
